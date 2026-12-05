@@ -244,10 +244,10 @@
     {#if canSave || saving || saveNote}
       <div class="card save">
         {#if saving}
-          <p>Saving the desktop. The machine is paused for about 40 s and the screen may freeze; nothing is lost.</p>
+          <p>Saving the desktop. The machine pauses for a few seconds and the screen may freeze; nothing is lost.</p>
         {:else}
           {#if canSave}<button id="save" class="btn btn-secondary" type="button" onclick={saveNow}>Save desktop for next visit</button>
-            <p class="dim">Keeps this running desktop (about 1 GB) in this browser only, tied to this disk image, so the next visit can resume in about 10 s instead of booting. The machine pauses while it saves.</p>{/if}
+            <p class="dim">Keeps this running desktop (about 1.3 GB) in this browser only, tied to this disk image, so the next visit can resume in about 5 s instead of booting. The machine pauses while it saves.</p>{/if}
           {#if saveNote}<p id="savenote">{saveNote}</p>{/if}
         {/if}
       </div>

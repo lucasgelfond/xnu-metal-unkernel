@@ -7,12 +7,17 @@ const a = process.argv.slice(2), o = (n, d) => { const i = a.indexOf('--' + n); 
 const ctx = await chromium.launchPersistentContext(o('profile'), { channel: 'chrome', headless: false, viewport: { width: 1100, height: 900 }, args: ['--enable-unsafe-webgpu', '--enable-gpu'] });
 const page = ctx.pages()[0] ?? await ctx.newPage(); const R = {};
 try {
-  await page.goto(o('base') + '?' + o('q', 'XNU_TIMEOUT=0'));
-  await page.setInputFiles('#pick', o('img'));
-  await page.waitForSelector('#resume', { timeout: 20000 }); R.resumeButton = (await page.textContent('#resume')).replace(/\s+/g, ' ').trim();
-  const t = Date.now(); await page.click('#resume');
+  const hook = o('hook') === '1';   // --hook 1: the harness path (?resume=1 in the URL, the file set on #file) instead of the Resume button
+  await page.goto(o('base') + '?' + o('q', 'XNU_TIMEOUT=0') + (hook ? '&resume=1' : ''));
+  let t = Date.now();
+  if (hook) await page.setInputFiles('#file', o('img'));
+  else {
+    await page.setInputFiles('#pick', o('img'));
+    await page.waitForSelector('#resume', { timeout: 20000 }); R.resumeButton = (await page.textContent('#resume')).replace(/\s+/g, ' ').trim();
+    t = Date.now(); await page.click('#resume');
+  }
   await page.waitForFunction(() => window.xnu?.resume, null, { timeout: 120000, polling: 100 }); R.resume = await page.evaluate(() => window.xnu.resume); R.resumeS = (Date.now() - t) / 1000;
-  await page.waitForFunction(() => /root# $/.test(window.xnu.output), null, { timeout: 60000 });
+  await page.waitForFunction(() => /(?:root|xnu-wasm)# /.test(window.xnu.output), null, { timeout: 60000 });
   await page.waitForTimeout(3000);
   await page.evaluate(() => xnu.type('echo V=$VAR; ls /tmp/after.txt 2>&1; echo END-$((40+2))\n'));
   await page.waitForFunction(() => /END-42/.test(xnu.output), null, { timeout: 60000 });

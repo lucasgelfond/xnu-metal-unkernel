@@ -322,6 +322,9 @@ self.onmessage = async ({ data: m }) => {
       [kernel, kwemu] = await Promise.all([fetchBytes(m.fallback.kernelUrl), fetchBytes(m.fallback.kwemuUrl)]);
       post({ type: 'build', build: m.fallback.build });
     }
+    const tFetch = performance.now();
+    const mem64 = moduleMemory64(kernel);
+    m.env.XNU_DRAM_MIB = String(pickDram(m.env, m.compat || {}, { desktop: mem64 && (!!m.gpu || fullBoot(m)) }).mib);
     // ?cpus=N (N >= 2): a kernel built for several CPUs (XNU_SMP=1; ?kernel= its shared/xnu.wasm): the other CPUs' instances,
     // xnu-cpu.wasm and kwemu-cpu.wasm next to it, run in Workers of their own (host/smp/cpus.mjs)
     let smp = null;
@@ -330,9 +333,6 @@ self.onmessage = async ({ data: m }) => {
       const others = m.cpus < 2 ? null : await Promise.all([fetchBytes(sib(m.kernelUrl, 'xnu.wasm', 'xnu-cpu.wasm')), fetchBytes(sib(m.kwemuUrl, 'kwemu.wasm', 'kwemu-cpu.wasm'))]);
       smp = { cpu: 0, ncpus: m.cpus, others: others && { kernel: others[0], kwemu: others[1], env: { ...m.env } } };
     }
-    const tFetch = performance.now();
-    const mem64 = moduleMemory64(kernel);
-    m.env.XNU_DRAM_MIB = String(pickDram(m.env, m.compat || {}, { desktop: mem64 && (!!m.gpu || fullBoot(m)) }).mib);
     const gpuNotice = m.gpu && !mem64 ? gpu32Notice(m.compat || {}) : null;
     if (gpuNotice) print(`[gpu] ${gpuNotice}\n`);
     const ro = !!m.env.XNU_DISK_RO;

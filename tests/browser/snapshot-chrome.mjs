@@ -94,7 +94,7 @@ try {
       R.a1 = await sh('echo $((6*7)) $VAR; uname -sr; ls /usr/bin | wc -l'); R.before = await sh('cat /tmp/before.txt'); R.after = await sh('ls /tmp/after.txt 2>&1');
       log(`answers ${R.a1} | before: ${R.before} | after: ${R.after}`);
     } else if (R.resume?.ok && keep) {
-      // TextEdit was left open (with its window) at the save: what is an app open now? a document into the running TextEdit, and a cold Calculator
+      // TextEdit was left open (with its window) at the save: what is an app open now? a document into the running TextEdit (a cold Calculator was tried: the screen diff is fooled by TextEdit losing focus)
       const settled = await shot('settled'); await page.waitForTimeout(15000);
       const openAndWatch = async (cmd, tag, ref) => {
         const t = Date.now(); let seen = null, i = 0, ret;
@@ -105,8 +105,6 @@ try {
       await sh('echo hi > /tmp/a.txt; echo hi2 > /tmp/b.txt', 60000);
       const ref1 = await shot('ref1');
       R.docIntoRunningTextEdit = await openAndWatch('launchctl asuser 501 /usr/bin/open -a TextEdit /tmp/a.txt\n', 'doc', ref1); log(`doc into running TextEdit: screen changed after ${R.docIntoRunningTextEdit}`);
-      await page.waitForTimeout(10000); const ref2 = await shot('ref2');
-      R.coldCalculator = await openAndWatch('launchctl asuser 501 /usr/bin/open -a Calculator\n', 'calc', ref2); log(`cold Calculator: screen changed after ${R.coldCalculator}`);
       R.desktopOnScreenCheck = R.desktopOnScreen;
     } else if (R.resume?.ok) {
       const base0 = white(await shot('settled')); R.baseWhite = base0;
