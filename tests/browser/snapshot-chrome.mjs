@@ -6,10 +6,11 @@
 // single: a variable and a file before the save, a file after it; the resume must show the first two and not the third.
 // desk:   Dock seen, TextEdit opened once and quit, settle, save (xnu.saveMachine()); resume: seconds from picking the file to the saved
 //         desktop on screen (a screenshot that matches the one taken at the save), then `open -a TextEdit` to its window (the white of its page).
-import { chromium } from '@playwright/test';
+import { createRequire } from 'node:module';
+const { chromium } = createRequire(process.env.HOME + '/Projects/xnu-wasm/tests/browser/package.json')('@playwright/test');
 import fs from 'node:fs'; import path from 'node:path'; import { execFileSync } from 'node:child_process';
 const a = process.argv.slice(2), [kind, phase] = a, o = (n, d) => { const i = a.indexOf('--' + n); return i < 0 ? d : a[i + 1]; };
-const base = o('base'), img = o('img'), out = o('out'), profile = o('profile'), settle = +o('settle', 60);
+const base = o('base'), img = o('img'), out = o('out'), profile = o('profile'), settle = +o('settle', 60), keep = o('keep', '0') === '1';   // --keep 1: TextEdit stays open (window and all) at the save
 fs.mkdirSync(out, { recursive: true });
 const log = (m) => console.error(`[${new Date().toTimeString().slice(0, 8)}] ${m}`);
 const sec = (t0) => +((Date.now() - t0) / 1000).toFixed(2);
@@ -37,7 +38,7 @@ async function sh(cmd, ms = 120000) {
 const stats = (s) => JSON.stringify(s);
 const single = kind === 'single';
 const url = base + (single ? '?single=1&snapshot=1' : `?multiuser=1&gpu=1&fps=1&w32=0&XNU_DRAM_MIB=4096&snapshot=1`) + (phase === 'resume' ? '&resume=1' : '') + '&XNU_TIMEOUT=0' + (o('q') ? '&' + o('q') : '');   // --q 'cpus=1': more query
-const prompt = single ? /root# $/ : /xnu-wasm# /;
+const prompt = single ? /root# $/ : /console shell \(pid \d+\)\s*[^]*xnu-wasm# /;   // the desktop: the shell line follows the one-time prep boot
 try {
   const tGoto = Date.now();
   await page.goto(url);
@@ -55,7 +56,7 @@ try {
       const t = Date.now(); let seen = null;
       while (sec(t) < 900 && seen === null) { if (white(await shot('te-' + Math.floor(sec(t)))) > b0 + 0.12) seen = sec(t); await page.waitForTimeout(3000); }
       R.textEditSeen = seen; log(`TextEdit window ${seen}`);
-      await page.evaluate(() => xnu.type('pkill -x TextEdit; sleep 5; echo KILLED-$((40+2))\n')); await waitOut(/KILLED-42/, 900000);
+      if (!keep) { await page.evaluate(() => xnu.type('pkill -x TextEdit; sleep 5; echo KILLED-$((40+2))\n')); await waitOut(/KILLED-42/, 900000); }
       await page.waitForTimeout(settle * 1000);
     }
     R.plan = await page.evaluate(() => ({ build: xnu.compat?.plan?.build, cpus: xnu.compat?.plan?.cpus, isolated: crossOriginIsolated, cores: navigator.hardwareConcurrency }));
@@ -86,6 +87,21 @@ try {
     if (single) {
       R.a1 = await sh('echo $((6*7)) $VAR; uname -sr; ls /usr/bin | wc -l'); R.before = await sh('cat /tmp/before.txt'); R.after = await sh('ls /tmp/after.txt 2>&1');
       log(`answers ${R.a1} | before: ${R.before} | after: ${R.after}`);
+    } else if (R.resume?.ok && keep) {
+      // TextEdit was left open (with its window) at the save: what is an app open now? a document into the running TextEdit, and a cold Calculator
+      const settled = await shot('settled'); await page.waitForTimeout(15000);
+      const openAndWatch = async (cmd, tag, ref) => {
+        const t = Date.now(); let seen = null, i = 0, ret;
+        await page.evaluate((c) => xnu.type(c), [cmd][0]);
+        while (sec(t) < 300 && seen === null) { const f = await shot(`${tag}-${String(i++).padStart(3, '0')}`); if (differ(f, ref) > 0.02) seen = sec(t); await page.waitForTimeout(250); }
+        return seen;
+      };
+      await sh('echo hi > /tmp/a.txt; echo hi2 > /tmp/b.txt', 60000);
+      const ref1 = await shot('ref1');
+      R.docIntoRunningTextEdit = await openAndWatch('launchctl asuser 501 /usr/bin/open -a TextEdit /tmp/a.txt\n', 'doc', ref1); log(`doc into running TextEdit: screen changed after ${R.docIntoRunningTextEdit}`);
+      await page.waitForTimeout(10000); const ref2 = await shot('ref2');
+      R.coldCalculator = await openAndWatch('launchctl asuser 501 /usr/bin/open -a Calculator\n', 'calc', ref2); log(`cold Calculator: screen changed after ${R.coldCalculator}`);
+      R.desktopOnScreenCheck = R.desktopOnScreen;
     } else if (R.resume?.ok) {
       const base0 = white(await shot('settled')); R.baseWhite = base0;
       const tt = Date.now(), m = (await outp()).length; let seen = null, i = 0;
