@@ -49,7 +49,9 @@ export async function machineStamp({ kernel, kwemu, env, wisp, gpu, adapter, dis
     // several CPUs: how many, and the build of the other CPUs' modules (a machine saved with another count or build is not resumed)
     cpus: smp?.ncpus ?? 0, smpBuild: smp?.others ? `${await sha(smp.others.kernel)}+${await sha(smp.others.kwemu)}` : null,
     kind: 'page', kernel: await sha(kernel), kwemu: kwemu ? await sha(kwemu) : null, code: await codeHash(),
-    env: await sha(new TextEncoder().encode(JSON.stringify(Object.entries(env).filter(([k]) => !IGNORED_ENV.has(k)).sort()))),
+    // (the one-time prep boot of a fresh image runs single-user with `-s` put in front of XNU_BOOTARGS and then goes multi-user in the same machine: a
+    // snapshot of that machine is the same one a later boot of the prepared image resumes, so `-s` does not count)
+    env: await sha(new TextEncoder().encode(JSON.stringify(Object.entries(env).filter(([k]) => !IGNORED_ENV.has(k)).map(([k, v]) => [k, k === 'XNU_BOOTARGS' ? String(v).replace(/(^|\s)-s(?=\s|$)/g, ' ').trim() : v]).filter(([k, v]) => !(k === 'XNU_BOOTARGS' && v === '')).sort()))),
     net: !!wisp, gpu: gpu ? { adapter, facts: gpu.facts } : null, disk, mode,
   };
 }
