@@ -137,6 +137,8 @@ The account's weekly limit stopped agents once (10:18; resets Dec 6 13:00 New Yo
        once with the noise filters (bg.txt in resume 2 open). Next: Calculator/Safari on a resume
        (the disk floor stopped both tries), repeat the comparison >= 3 each; Chrome: the kernel lists pages in use (export), format into host/,
        OPFS file, lazydisk overlay, ?resume=1 (plan in agent-log 2026-12-01 evening).
+       2026-12-05 (branch snap-fmt3, agent-log): format 3 + resume/save buttons; 4 CPUs resume 9.2 s to the saved desktop, save pause still ~40 s (native gzip),
+       incremental re-save ~12 s. Open: typing after a page-driven resume (button) did not reach the shell in the single-user UI test.
 5. [ ] bi-d19 (one clock reading per crossing, flush counters): built, never booted alone or through the full list; bi-d18's null syscall is 1.27x bi-d17's.
        More checker runs of kwemu 0022.
 6. [ ] First login done by the disk maker (docs/first-login-in-disk-maker.md): smallest test is comparing boots 1-3.

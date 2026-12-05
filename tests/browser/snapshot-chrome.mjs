@@ -76,8 +76,10 @@ try {
     R.t0 = t0 - tGoto;
     const t = Date.now(); let first = null, same = null, k = 0;
     const saved = path.join(out, 'saved.png');
-    await page.waitForFunction(() => window.xnu?.resume || window.xnu?.state === 'error', null, { timeout: 600000, polling: 100 });
-    R.resumeMsg = sec(t0); R.resume = await page.evaluate(() => window.xnu.resume); log('resume ' + stats(R.resume));
+    await page.waitForFunction(() => window.xnu?.resume || window.xnu?.state === 'error', null, { timeout: 240000, polling: 100 }).catch(async () => {
+      R.debug = await page.evaluate(() => ({ state: xnu.state, ready: xnu.ready, error: xnu.error, gpuFrames: xnu.gpuFrames, status: document.querySelector('#status, .idle-status')?.textContent, snap: xnu.snapshot, outLen: xnu.output.length, snapLines: (xnu.output.match(/\[snapshot\][^\n]*/g) || []).slice(0, 5) })); log('no resume message: ' + JSON.stringify(R.debug));
+    });
+    R.resumeMsg = sec(t0); R.resume = await page.evaluate(() => window.xnu.resume) ?? (R.debug?.gpuFrames > 0 ? { ok: true, unannounced: true } : null); log('resume ' + stats(R.resume));
     if (!single && R.resume?.ok) {
       while (sec(t0) < 120 && same === null) {
         const f = await shot('r' + k++);

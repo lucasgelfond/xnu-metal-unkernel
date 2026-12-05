@@ -450,8 +450,10 @@ self.onmessage = async ({ data: m }) => {
           const jit = await snap.readJit(o.src, o.meta);
           await k.restore(o.meta, snap.memoryWriter(o.src, o.meta, { par: snapOpts.par }), jit);
           const tMem = performance.now();
+          print(`[snapshot] resume: memory restored in ${Math.round(tMem - t1)} ms\n`);
           const g = await snap.readGpu(o.src, o.meta);
           if (g) { try { await gpu.load(g); } finally { g.close(); } }
+          print(`[snapshot] resume: GPU state loaded at ${Math.round(performance.now() - t1)} ms\n`);
           const pl = snap.planesFromJson(o.meta);
           if (pl) planes.load(pl);
           const flows = netRef ? resetFlows(netRef, o.meta.extra.flows ?? []) : 0;

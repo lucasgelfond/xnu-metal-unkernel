@@ -214,6 +214,19 @@ export async function openMachine({ stamp, disk }) {
   restorePhases.verifyMs = Math.round(now() - t);
   return { meta: r.meta, src, close: () => h.close() };
 }
+// What is saved, read from the page's thread without opening the file for a Worker: { bytes, savedAt (ms), diskKey, cpus, mib } or null.
+// Cheap (the header only) and not checked (openMachine checks everything); call it before a boot, while no Worker holds the file.
+export async function peekMachine() {
+  try {
+    const f = await (await (await navigator.storage.getDirectory()).getFileHandle(FILE)).getFile(), size = f.size;
+    if (size < MAGIC.length + TAIL) return null;
+    if (new TextDecoder().decode(await f.slice(0, 8).arrayBuffer()) !== MAGIC) return null;
+    const tail = new Uint8Array(await f.slice(size - TAIL).arrayBuffer()), hlen = new DataView(tail.buffer).getUint32(0, true);
+    if (hlen > size - TAIL - 8) return null;
+    const m = JSON.parse(new TextDecoder().decode(await f.slice(size - TAIL - hlen, size - TAIL).arrayBuffer()));
+    return { bytes: size, savedAt: Number(BigInt(m.utcNs) / 1000000n), diskKey: m.disk?.key ?? null, cpus: m.stamp?.cpus ?? 0, mode: m.stamp?.mode ?? null, mib: Math.round(savedBytes(m) / 2 ** 20) };
+  } catch { return null; }
+}
 export async function removeMachine() { const dir = await navigator.storage.getDirectory(); await dir.removeEntry(FILE).catch(() => {}); }
 
 export const savedBytes = (meta) => meta.mem.units.reduce((a, u, i) => a + (u ? Math.min(meta.mem.unit, meta.mem.size - i * meta.mem.unit) : 0), 0);
