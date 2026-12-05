@@ -31,6 +31,8 @@
   let frames = $state(0), screenContent = $state(false), gpuFrames = $state(0), bootMode = $state(null);
   let dragging = $state(false);
   let confirmClear = $state(false);
+  let saved = $state.raw(null);       // the saved desktop for the chosen file: { bytes, savedAt, mib } (web/snapshot.mjs), or null
+  let saving = $state(false), saveNote = $state('');
   let failedAt = $state('browser');   // the step a failed boot stopped in
 
   let screenEl, termEl, dropEl, runEl;
@@ -66,6 +68,11 @@
       frames = d.n; screenContent = d.content;
     } else if (kind === 'gpuFrame') {
       gpuFrames = d.n;
+    } else if (kind === 'snapshot') {
+      saving = false;
+      saveNote = d.ok ? `Saved the desktop in ${(d.ms / 1000).toFixed(0)} s (${fmtSize(d.bytes)}). Next visit: choose the same image and Resume desktop` : `Not saved: ${d.error}`;
+    } else if (kind === 'resume') {
+      if (!d.ok) saveNote = `Not resumed (${d.why}); booting normally`;
     } else if (kind === 'mode') {
       bootMode = d.mode;
     } else if (kind === 'source') {
@@ -109,7 +116,14 @@
   });
 
   // choosing only selects; Boot starts it, in the mode set by then
-  function choose(file) { if (file) { chosen = file; confirmClear = false; } }
+  function choose(file) {
+    if (!file) return;
+    chosen = file; confirmClear = false; saved = null; saveNote = '';
+    engine?.peekSnapshot?.(file).then((p) => { if (chosen === file) saved = p; }, () => {});
+  }
+  function resumeNow() { if (chosen) { if (saved?.mode) mode = saved.mode; const f = chosen; saved = null; chosen = null; engine.bootFile(f, { resume: true }); } }
+  function saveNow() { saving = true; saveNote = ''; engine.saveMachine(); }
+  const canSave = $derived(active && bootMode === 'multi' && gpuFrames > 0 && !!source && source.kind === 'disk');
   let pending = null;   // a boot asked for before the engine loaded
   function bootNow(file) {
     if (!file) return;
@@ -196,6 +210,11 @@
         {chosen ? 'Boot' : active ? 'Restart' : 'Boot'}
       </button>
       {/if}
+      {#if chosen && saved}
+      <button id="resume" class="btn btn-secondary" type="button" onclick={resumeNow} disabled={!engine}>
+        Resume desktop <span class="dim">saved {new Date(saved.savedAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}, {fmtSize(saved.bytes)}</span>
+      </button>
+      {/if}
       <div class="clear">
         {#if confirmClear}
           <span class="confirm-text" id="confirm-text">Delete the changes this site saved for your disks?</span>
@@ -220,6 +239,18 @@
       </div>
     {:else}
       <p id="status" class="idle-status" aria-live="polite">{status}</p>
+    {/if}
+
+    {#if canSave || saving || saveNote}
+      <div class="card save">
+        {#if saving}
+          <p>Saving the desktop. The machine pauses for a few seconds and the screen may freeze; nothing is lost.</p>
+        {:else}
+          {#if canSave}<button id="save" class="btn btn-secondary" type="button" onclick={saveNow}>Save desktop for next visit</button>
+            <p class="dim">Keeps this running desktop (about 1.3 GB) in this browser only, tied to this disk image, so the next visit can resume in about 5 s instead of booting. The machine pauses while it saves.</p>{/if}
+          {#if saveNote}<p id="savenote">{saveNote}</p>{/if}
+        {/if}
+      </div>
     {/if}
 
     <div class="display" hidden={!showScreen}>
@@ -287,6 +318,8 @@
   .confirm-text { font-size: 13px; color: var(--text-1); }
   .error { color: var(--danger); font-size: 14px; }
 
+  .save { display: grid; gap: 0.5rem; font-size: 14px; }
+  .save .btn { justify-self: start; }
   .idle-status { color: var(--text-2); font-size: 14px; }
   .idle-status:empty { display: none; }
   .run { display: grid; gap: 0.75rem; scroll-margin-top: 0.75rem; }

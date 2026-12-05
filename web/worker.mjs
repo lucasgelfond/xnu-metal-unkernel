@@ -258,7 +258,7 @@ function diskStatsSave() {
   DISK_STATS2.forEach((k, i) => { diskStatsView[8 + i] = st[k] ?? -1; });
   if (kStats) { diskStatsView[6] = kStats.jitCompiles ?? 0; diskStatsView[7] = kStats.jitMs ?? 0; }
 }
-let kRef = null, snapCtx = null, snapBusy = false, netRef = null;   // the running machine, for { type: 'snapshot' }
+let kRef = null, snapCtx = null, snapBusy = false, netRef = null, snapOpts = {};   // the running machine, for { type: 'snapshot' }
 function askSnapshot() {
   const say = (m) => post({ type: 'snapshot', ...m });
   if (!kRef || !snapCtx) return say({ ok: false, error: 'no machine is running' });
@@ -272,9 +272,10 @@ function askSnapshot() {
       if (state.refused) throw new Error(state.refused);
       seal = diskDev?.seal?.();
       if (!seal) throw new Error('this disk keeps no changes in browser storage (a snapshot needs a picked disk image read on demand, not ?direct=1 or ?import=1)');
-      const r = await snap.saveMachine(state, { stamp: snapCtx.stamp, disk: { key: diskDev.key, ...seal }, extra: { flows: flowsOf(netRef), tail, fb: fbArgs } });
+      const r = await snap.saveMachine(state, { stamp: snapCtx.stamp, disk: { key: diskDev.key, ...seal }, extra: { flows: flowsOf(netRef), tail, fb: fbArgs }, opts: snapOpts });
+      print(`[snapshot] save ${r.mode}: ${Math.round(r.ms)} ms, ${(r.bytes / 2 ** 20).toFixed(0)} MiB file (${(r.packed / 2 ** 20).toFixed(0)} MiB new), units ${r.written} written / ${r.reused} reused / ${r.zero} zero, ${r.codec}, ${r.par} in flight; ${JSON.stringify(r.phases)}\n`);
       diskDev.sealKeep(seal.token);
-      say({ ok: true, ms: Math.round(r.ms), pauseMs: Math.round(performance.now() - t0), raw: r.raw, packed: r.packed, bytes: r.bytes, runs: r.runs, gpuMs: r.gpuMs ?? null, scanMs: r.scanMs, packMs: r.packMs, memMiB: Math.round(state.memory.byteLength / 2 ** 20), overlayBytes: seal.dataBytes });
+      say({ ok: true, mode: r.mode, written: r.written, reused: r.reused, zero: r.zero, phases: r.phases, codec: r.codec, ms: Math.round(r.ms), pauseMs: Math.round(performance.now() - t0), raw: r.raw, packed: r.packed, bytes: r.bytes, gpuMs: r.phases.gpuMs, memMiB: Math.round(state.memory.byteLength / 2 ** 20), overlayBytes: seal.dataBytes });
     } catch (e) {
       if (seal) diskDev.sealDrop(seal.token);
       say({ ok: false, error: String(e && e.message || e) });
@@ -321,6 +322,9 @@ self.onmessage = async ({ data: m }) => {
       [kernel, kwemu] = await Promise.all([fetchBytes(m.fallback.kernelUrl), fetchBytes(m.fallback.kwemuUrl)]);
       post({ type: 'build', build: m.fallback.build });
     }
+    const tFetch = performance.now();
+    const mem64 = moduleMemory64(kernel);
+    m.env.XNU_DRAM_MIB = String(pickDram(m.env, m.compat || {}, { desktop: mem64 && (!!m.gpu || fullBoot(m)) }).mib);
     // ?cpus=N (N >= 2): a kernel built for several CPUs (XNU_SMP=1; ?kernel= its shared/xnu.wasm): the other CPUs' instances,
     // xnu-cpu.wasm and kwemu-cpu.wasm next to it, run in Workers of their own (host/smp/cpus.mjs)
     let smp = null;
@@ -329,9 +333,6 @@ self.onmessage = async ({ data: m }) => {
       const others = m.cpus < 2 ? null : await Promise.all([fetchBytes(sib(m.kernelUrl, 'xnu.wasm', 'xnu-cpu.wasm')), fetchBytes(sib(m.kwemuUrl, 'kwemu.wasm', 'kwemu-cpu.wasm'))]);
       smp = { cpu: 0, ncpus: m.cpus, others: others && { kernel: others[0], kwemu: others[1], env: { ...m.env } } };
     }
-    const tFetch = performance.now();
-    const mem64 = moduleMemory64(kernel);
-    m.env.XNU_DRAM_MIB = String(pickDram(m.env, m.compat || {}, { desktop: mem64 && (!!m.gpu || fullBoot(m)) }).mib);
     const gpuNotice = m.gpu && !mem64 ? gpu32Notice(m.compat || {}) : null;
     if (gpuNotice) print(`[gpu] ${gpuNotice}\n`);
     const ro = !!m.env.XNU_DISK_RO;
@@ -430,6 +431,7 @@ self.onmessage = async ({ data: m }) => {
     });
     fbMemory = k.memory; kStats = k.stats;
     gpuMem = k.memory;
+    snapOpts = { codec: m.env.XNU_SNAP_CODEC, par: +m.env.XNU_SNAP_PAR || 0, unit: +m.env.XNU_SNAP_UNIT || 0, full: m.env.XNU_SNAP_FULL === '1' };   // (measurements: ?XNU_SNAP_CODEC=deflate-raw&XNU_SNAP_PAR=8&XNU_SNAP_FULL=1)
     kRef = k; snapCtx = { stamp, smp: !!smp, yields: !!(m.wisp || m.gpu || m.env.XNU_YIELD === '1') };
     smpArea = () => k.smp?.area;
     gpuWorker?.postMessage({ type: 'memory', memory: k.memory });
@@ -445,11 +447,13 @@ self.onmessage = async ({ data: m }) => {
       } else {
         try {
           raw.sealRevert(o.meta.disk);
-          const jit = await snap.readJit(o.src, o.meta, { codec: snap.codec });
-          await k.restore(o.meta, snap.memoryWriter(o.src, o.meta, { codec: snap.codec, hash: snap.hash }), jit);
+          const jit = await snap.readJit(o.src, o.meta);
+          await k.restore(o.meta, snap.memoryWriter(o.src, o.meta, { par: snapOpts.par }), jit);
           const tMem = performance.now();
-          const g = await snap.readGpu(o.src, o.meta, { codec: snap.codec });
+          print(`[snapshot] resume: memory restored in ${Math.round(tMem - t1)} ms\n`);
+          const g = await snap.readGpu(o.src, o.meta);
           if (g) { try { await gpu.load(g); } finally { g.close(); } }
+          print(`[snapshot] resume: GPU state loaded at ${Math.round(performance.now() - t1)} ms\n`);
           const pl = snap.planesFromJson(o.meta);
           if (pl) planes.load(pl);
           const flows = netRef ? resetFlows(netRef, o.meta.extra.flows ?? []) : 0;
@@ -458,7 +462,8 @@ self.onmessage = async ({ data: m }) => {
           if (o.meta.extra.tail) { print(o.meta.extra.tail); flush(); }
           const f = o.meta.extra.fb; if (f) fbSend(...f);
           gpu?.showAgain();
-          resumed = { ok: true, ms: Math.round(performance.now() - t1), memMs: Math.round(tMem - t1), waitMs: wait, flows, mib: Math.round(snap.savedBytes(o.meta) / 2 ** 20) };
+          print(`[snapshot] resume: memory ${Math.round(tMem - t1)} ms (incl. kernel restore ${JSON.stringify(snap.restorePhases)}), total ${Math.round(performance.now() - t1)} ms\n`);
+          resumed = { ok: true, phases: { ...snap.restorePhases }, ms: Math.round(performance.now() - t1), memMs: Math.round(tMem - t1), waitMs: wait, flows, mib: Math.round(snap.savedBytes(o.meta) / 2 ** 20) };
           post({ type: 'resume', ...resumed });
         } catch (e) {
           throw new Error(`the saved machine could not be restored (${e && e.message || e}); open the page without ?resume=1 for a normal boot`);

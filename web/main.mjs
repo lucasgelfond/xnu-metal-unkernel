@@ -237,7 +237,7 @@ export function startXnu(ui) {
     const mode = queryMode || ui.mode?.() || 'single';
     msg = { ...msg, diskStats, compat: page, caps: xnu.compat.caps,
       fallback: pl.fallback && { ...pl.fallback, kernelUrl: new URL(pl.fallback.kernelUrl, location.href).href, kwemuUrl: new URL(pl.fallback.kwemuUrl, location.href).href } };
-    if (q.has('snapshot') || resumeWanted) env.XNU_YIELD = '1';   // the kernel's loop must yield for a save request to arrive (web/worker.mjs)
+    if (q.has('snapshot') || resumeWanted || msg.resume || (msg.diskFile && mode === 'multi' && !msg.ramdisk)) env.XNU_YIELD = '1';   // the kernel's loop must yield for a save request to arrive (web/worker.mjs)
     worker?.terminate();
     prepPending = false; prepLines = [];
     term?.reset(); xnu.output = ''; xnu.result = xnu.stats = xnu.error = null; xnu.frames = 0;
@@ -321,11 +321,17 @@ export function startXnu(ui) {
       type: 'boot',
       kernelUrl: new URL(pl.kernelUrl, location.href).href,
       kwemuUrl: new URL(pl.kwemuUrl, location.href).href,
-      env, mode, resume: resumeWanted, cpus: pl.cpus, cache: q.get('cache') !== '0', input: ring, events: evRing, gpu: q.get('gpu') === '1' ? { airwgslUrl: q.get('airwgsl') || '/gpu/airwgsl_js.wasm', canvas: gpuCanvas, cacheUrl: q.get('gpucache') } : null, wisp: q.get('net') === '1' ? new URL(q.get('wisp') || '/wisp/', location.href).href.replace(/^http/, 'ws') : (q.get('wisp') || null), ...msg,
+      env, mode, resume: resumeWanted || !!msg.resume, cpus: pl.cpus, cache: q.get('cache') !== '0', input: ring, events: evRing, gpu: q.get('gpu') === '1' ? { airwgslUrl: q.get('airwgsl') || '/gpu/airwgsl_js.wasm', canvas: gpuCanvas, cacheUrl: q.get('gpucache') } : null, wisp: q.get('net') === '1' ? new URL(q.get('wisp') || '/wisp/', location.href).href.replace(/^http/, 'ws') : (q.get('wisp') || null), ...msg,
     }, gpuCanvas ? [gpuCanvas] : []);
   }
 
-  async function bootFile(file) {
+  // the saved machine (web/snapshot.mjs peekMachine) if it belongs to this picked file: { bytes, savedAt, mib, cpus } or null. Call before a boot.
+  async function peekSnapshot(file) {
+    if (!file || !(await navigator.storage?.getDirectory?.().catch(() => null))) return null;
+    const p = await (await import('./snapshot.mjs')).peekMachine();
+    return p && p.diskKey === `${file.name}-${file.size}-${file.lastModified}` ? p : null;
+  }
+  async function bootFile(file, opts = {}) {
     const head = new Uint8Array(await file.slice(0, 4).arrayBuffer());
     const macho = head[0] === 0xcf && head[1] === 0xfa && head[2] === 0xed && head[3] === 0xfe;
     // A disk image is read where it is, on demand (web/lazydisk.mjs: a .dmg by its
@@ -342,7 +348,7 @@ export function startXnu(ui) {
     xnu.guest = macho;
     emit('source', { kind: macho ? 'guest' : 'disk', name: file.name, size: file.size });
     if (macho) boot({ ramdisk: await file.arrayBuffer() });
-    else boot({ diskFile: file, direct, lazy });
+    else boot({ diskFile: file, direct, lazy, ...(opts.resume ? { resume: true } : {}) });
   }
   const bootUrl = (url) => {
     xnu.guest = false;
@@ -352,7 +358,7 @@ export function startXnu(ui) {
   const bootOpfs = () => { xnu.guest = false; emit('source', { kind: 'disk', name: 'the stored disk' }); return boot({ diskName: 'disk.img' }); };
   const bootGuest = (name) => fetch(new URL(`guests/${encodeURIComponent(name)}`, location.href)).then((r) => r.blob()).then((b) => bootFile(new File([b], name)));
   // the last boot again (the same disk or guest; the page's mode now)
-  const reboot = () => (lastMsg ? boot(lastMsg) : null);
+  const reboot = () => (lastMsg ? boot((({ resume, ...m }) => m)(lastMsg)) : null);
   const stop = () => { worker?.terminate(); worker = null; setState('idle'); setPhase('idle'); };
 
   // delete whatever this site keeps in OPFS (disk changes, imported disks)
@@ -379,5 +385,5 @@ export function startXnu(ui) {
     if (q.get('disk')) return bootUrl(q.get('disk'));
     return null;
   }
-  return { boot, bootFile, bootUrl, bootOpfs, bootGuest, reboot, stop, clear, autostart, xnu };
+  return { boot, bootFile, bootUrl, bootOpfs, bootGuest, reboot, stop, clear, autostart, peekSnapshot, saveMachine: xnu.saveMachine, xnu };
 }
