@@ -84,7 +84,7 @@ Workstreams (branch, state, next step):
   - JIT compile cost. The 4-way + ghost + ring 256 K cache cut interpreted 38 -> 27 % but made TextEdit SLOWER in Chrome (n=2: window1 +11 %, window2 +50 %), because compiles went 3-8x up. Next: time compiles directly, then async/batched compiles, no tier-up for tiny modules, cross-boot code cache.
   - iconservicesagent's CoreImage stitchable kernels in the GPU path (branch gpu-stitch).
   - Native libc: verification boot with counters, then A/B.
-  - Desktop snapshot in Chrome: ALREADY on main for 1 and 4 CPUs (a0769ee, 1b7eafd; web/snapshot.mjs, host/snapfile.mjs, ?resume=1, xnu.saveMachine(); harness tests/browser/snapshot-chrome.mjs). 4 CPUs on 2026-12-03: save pause 38.6 s, file 955 MiB, resume 7.7 s, desktop on screen 8.4-8.7 s. Now: re-measure on the release kernel with prep v3 and TextEdit kept open (work/snapcycle/base). Then: an untested format-3 rewrite (work/snap-tree, docs/snapshot-speed.md: 256 KiB units, dedupe, parallel compression) for the save and restore times; then UI (auto-save after the first boot, offer resume), since only ?resume=1 exists.
+  - [x] Desktop snapshot in Chrome (format 3 + wasm32 LZ4 + parallel codec Workers + UI buttons, merged on main): 4 CPUs, 4 GiB DRAM, production 16384 MiB kernel, real `#save` and `#resume` buttons: full save pause `40.2 -> 5.26 s` (7.6x faster; 1.39 GB), incremental re-save `12.2 -> 3.91 s`, resume to saved desktop on screen `9.4 -> 5.18 s` (`loopMs 6.4 -> 1.94 s`), console echo + TextEdit document open `4.92 s`, 0 crashes. Single-user save `4.28 -> 0.84 s`, memory restore `470 -> 144 ms`. Gzip snapshots remain readable. Not yet deployed.
 - [ ] **Before any push** (the repo is PUBLIC; 108+ commits unpushed on 2026-12-04):
   - redact /Users/<name> paths in committed logs and scripts (about 20 files, e.g. tools/kwemu-aot/ab/*.out);
   - fix the mistyped Claude-Session id in 86bfbfb and 6f3344c (013DTvNN9BYq should be 013DTvNNcBYq);
@@ -136,8 +136,7 @@ The account's weekly limit stopped agents once (10:18; resets Dec 6 13:00 New Yo
        once with the noise filters (bg.txt in resume 2 open). Next: Calculator/Safari on a resume
        (the disk floor stopped both tries), repeat the comparison >= 3 each; Chrome: the kernel lists pages in use (export), format into host/,
        OPFS file, lazydisk overlay, ?resume=1 (plan in agent-log 2026-12-01 evening).
-       2026-12-05 (branch snap-fmt3, agent-log): format 3 + resume/save buttons; 4 CPUs resume 9.2 s to the saved desktop, save pause still ~40 s (native gzip),
-       incremental re-save ~12 s. Open: typing after a page-driven resume (button) did not reach the shell in the single-user UI test.
+       2026-12-05 (merged on main): format 3 + wasm32 LZ4 + parallel codec Workers + zero-unit skip + resume/save buttons; 4 CPUs (4 GiB DRAM, 16384 MiB kernel) full save 5.26 s (1.39 GB), incremental re-save 3.91 s, UI resume 5.18 s to saved desktop on screen (0 crashes, console echo + TextEdit doc open verified).
 5. [ ] bi-d19 (one clock reading per crossing, flush counters): built, never booted alone or through the full list; bi-d18's null syscall is 1.27x bi-d17's.
        More checker runs of kwemu 0022.
 6. [ ] First login done by the disk maker (docs/first-login-in-disk-maker.md): smallest test is comparing boots 1-3.
