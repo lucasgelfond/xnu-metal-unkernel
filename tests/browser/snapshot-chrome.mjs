@@ -64,6 +64,10 @@ try {
     const t1 = Date.now();
     R.save = await page.evaluate(() => xnu.saveMachine());
     R.saveWall = sec(t1); log('save ' + stats(R.save));
+    if (o('resave')) {   // --resave N: N more saves after waiting 30 s each (format 3 appends only the changed units): the incremental timing
+      R.resaves = [];
+      for (let i = 0; i < +o('resave'); i++) { await page.waitForTimeout(30000); const t = Date.now(); const r = await page.evaluate(() => xnu.saveMachine()); r.wall = sec(t); R.resaves.push(r); log('resave ' + stats(r)); }
+    }
     await shot('saved');
     if (single) { R.a2 = await sh('echo after > /tmp/after.txt; sync; echo wrote'); log('after: ' + R.a2); }
     else await page.waitForTimeout(5000);   // the machine runs on (the disk diverges); the resume must not see that

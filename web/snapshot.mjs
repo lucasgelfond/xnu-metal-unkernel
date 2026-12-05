@@ -2,25 +2,33 @@
 // The container is host/snapfile.mjs (shared with Node); here: gzip parts (CompressionStream), the fast checksum (host/fasthash.mjs),
 // the file in OPFS (FileSystemSyncAccessHandle), and the stamp that says which machine a file belongs to.
 //
-// Memory: every 16 KiB page that is not zero (no kernel-side list of the pages in use: the whole memory is looked at).
+// Format 3 (docs/snapshot-speed.md): the file is MAGIC, then generations, each = data blocks, the header (JSON), u32 its length, the
+// header's checksum (32 bytes). The last generation is the live one; its header's manifest names every block by (offset, length, SHA-256 of
+// the raw bytes). Memory is cut into UNIT-byte units: an all-zero unit has no block; a unit whose hash equals the same unit's in the
+// previous generation is not written again (a re-save appends only what changed); every block is checked by its hash when it is restored.
+// Memory: every unit that is not zero (no kernel-side list of the pages in use: the whole memory is looked at).
 // The disk: web/lazydisk.mjs's OPFS overlay is sealed at the save (a block written after it goes to a new slot), and the stamp names the
 // seal; a resume cuts the overlay back to it. A snapshot is refused when its disk, the kernel build, the host code, the browser's GPU
 // or the boot options are not the saved ones; nothing is changed before every check has passed.
 import { fastHash } from '../host/fasthash.mjs';
-import { writeSnapshot, checkSnapshot, memoryWriter, readJit, readGpu, savedBytes, planesFromJson, drive } from '../host/snapfile.mjs';
+import { planesToJson, planesFromJson } from '../host/snapfile.mjs';
+import { stampMismatch } from '../host/snapshot.mjs';
 
-export const FILE = 'machine.snap';
-export { savedBytes, planesFromJson, memoryWriter, readJit, readGpu };
+export const FILE = 'machine.snap', MAGIC = 'XNUWSNP3', FORMAT = 3, SUM = 32, TAIL = 4 + SUM;
+export { planesFromJson };
 
-async function through(u8, Stream) {
-  const s = new Stream('gzip'), w = s.writable.getWriter();
+async function through(u8, Stream, format) {
+  const s = new Stream(format), w = s.writable.getWriter();
   const fed = (async () => { await w.write(u8); await w.close(); })();
   const out = new Uint8Array(await new Response(s.readable).arrayBuffer());
   await fed;
   return out;
 }
-export const codec = { name: 'gzip', sync: false, compress: (u8) => through(u8, CompressionStream), decompress: (u8) => through(u8, DecompressionStream) };
-export const hash = { name: 'fast256', create: fastHash };
+// native streams, run off the Worker's thread; 'deflate-raw' = the same deflate without gzip's header and CRC32
+const codecs = {};
+for (const f of ['gzip', 'deflate-raw']) codecs[f] = { name: f, sync: false, compress: (u8) => through(u8, CompressionStream, f), decompress: (u8) => through(u8, DecompressionStream, f) };
+export const codec = codecs.gzip;
+export const hash = { name: 'sha256-16', create: fastHash };   // (the page's whole-file hash of format 2 is gone; blocks are SHA-256, see sha16)
 
 const sha = async (u8) => Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', u8)), (x) => x.toString(16).padStart(2, '0')).join('').slice(0, 16);
 
@@ -34,7 +42,7 @@ export async function codeHash() {
   return sha(new TextEncoder().encode(parts.join()));
 }
 
-const IGNORED_ENV = new Set(['XNU_TIMEOUT', 'XNU_STATS_MS', 'XNU_YIELD']);
+const IGNORED_ENV = new Set(['XNU_TIMEOUT', 'XNU_STATS_MS', 'XNU_YIELD', 'XNU_SNAP_CODEC', 'XNU_SNAP_PAR', 'XNU_SNAP_UNIT', 'XNU_SNAP_FULL']);
 // what a saved machine belongs to
 export async function machineStamp({ kernel, kwemu, env, wisp, gpu, adapter, disk, mode, smp = null }) {
   return {
@@ -56,22 +64,127 @@ async function openFile(name, create) {
 }
 const asSource = (h) => ({ size: h.getSize(), read(len, pos) { const b = new Uint8Array(len); if (h.read(b, { at: pos }) !== len) throw new Error('the file ends early'); return b; } });
 
-// Write the machine (state from kernel.requestSnapshot) into OPFS: tmp file, then it replaces FILE. -> { ms, raw, packed, runs, bytes, gpuMs }
-export async function saveMachine(state, { stamp, extra, disk }) {
-  const t0 = performance.now(), id = Array.from(crypto.getRandomValues(new Uint8Array(6)), (x) => x.toString(16).padStart(2, '0')).join('');
-  const tmp = `${FILE}.${id}.part`, dir = await navigator.storage.getDirectory(), h = await openFile(tmp, true);
-  let at = 0, closed = false;
+// ---- format 3 ----
+const hex = (b) => Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
+const sha16 = async (u8) => hex(new Uint8Array(await crypto.subtle.digest('SHA-256', u8)).subarray(0, 16));   // (u8 must not be on a SharedArrayBuffer)
+const sha256 = async (u8) => hex(new Uint8Array(await crypto.subtle.digest('SHA-256', u8)));
+const now = () => performance.now();
+export const UNIT = 256 << 10;
+const zeroHashes = new Map();   // unit length -> the hash of that many zero bytes
+const zeroHash = async (n) => { let h = zeroHashes.get(n); if (!h) zeroHashes.set(n, h = sha16(new Uint8Array(n))); return h; };
+const par = (o) => Math.max(2, Math.min(16, o?.par || (self.navigator?.hardwareConcurrency ?? 4)));
+
+// a memory identity: the hash of its units' hashes
+const memSha = (size, unit, units) => sha256(new TextEncoder().encode(`memory ${size} ${unit} ` + units.map((u) => (u ? u[0] : '0')).join()));
+
+// { meta } of the live generation in a sync source, or { refused }
+function readMeta(src) {
   try {
-    h.truncate(0);
-    const out = (b) => { for (let w = 0; w < b.length;) { const n = h.write(b.subarray(w), { at: at + w }); if (!n) throw new Error('OPFS wrote nothing (is the disk full?)'); w += n; } at += b.length; };
-    const r = await drive(writeSnapshot(state, { codec, hash, out, id, stamp, extra, disk }));
-    h.flush(); h.close(); closed = true;
-    await dir.removeEntry(FILE).catch(() => {});
-    await (await dir.getFileHandle(tmp)).move(FILE);
-    return { ...r, bytes: at, ms: performance.now() - t0, id };
+    const size = src.size;
+    if (size < MAGIC.length + TAIL) return { refused: 'not a snapshot (too short)' };
+    const magic = new TextDecoder().decode(src.read(8, 0));
+    if (magic !== MAGIC) return { refused: magic.startsWith('XNUWSNP') ? `snapshot format ${magic.slice(-1)}, this build reads ${FORMAT} (saved by an older build)` : 'not a snapshot' };
+    const tail = src.read(TAIL, size - TAIL), hlen = new DataView(tail.buffer, tail.byteOffset, 4).getUint32(0, true);
+    if (hlen > size - TAIL - 8) return { refused: 'damaged (header length)' };
+    const hb = src.read(hlen, size - TAIL - hlen), h = fastHash(); h.update(hb);
+    const got = h.digest();
+    for (let i = 0; i < SUM; i++) if (got[i] !== tail[4 + i]) return { refused: 'damaged (its header checksum differs; a save was cut short?)' };
+    const meta = JSON.parse(new TextDecoder().decode(hb));
+    if (meta.snap !== FORMAT) return { refused: `snapshot format ${meta.snap}` };
+    return { meta };
+  } catch (e) { return { refused: `unreadable (${e.message})` }; }
+}
+const liveBytes = (m) => m.mem.units.reduce((a, u) => a + (u ? u[2] : 0), 0) + (m.jit?.z ?? 0) + (m.gpu?.parts.reduce((a, p) => a + p.z, 0) ?? 0);
+
+// Write the machine (state from kernel.requestSnapshot) into OPFS. -> { ms, raw, packed, written, reused, zero, bytes, mode, phases }
+// A re-save appends to the live file when it is valid, same memory size and not mostly dead blocks (a failed one truncates back, so the old
+// generation stays); else a tmp file replaces FILE. opts: { codec: 'gzip'|'deflate-raw', par, unit, full } (XNU_SNAP_*)
+export async function saveMachine(state, { stamp, extra, disk, opts = {} }) {
+  const t0 = now(), id = Array.from(crypto.getRandomValues(new Uint8Array(6)), (x) => x.toString(16).padStart(2, '0')).join('');
+  const cdc = codecs[opts.codec] || codec, unit = opts.unit || UNIT, K = par(opts), u8 = state.memory, size = u8.byteLength;
+  const dir = await navigator.storage.getDirectory(), P = { copyMs: 0, hashMs: 0, packMs: 0, writeMs: 0, waitMs: 0, jitMs: 0, gpuMs: 0, headerMs: 0 };
+  // append to the live file, or start a new one
+  let h = null, prev = null, tmp = null, S0 = 0, mode = 'full';
+  if (!opts.full) {
+    try {
+      h = await openFile(FILE, false);
+      const r = readMeta(asSource(h));
+      if (!r.refused && r.meta.codec === cdc.name && r.meta.mem.unit === unit && r.meta.mem.size === size && h.getSize() < 1.6 * liveBytes(r.meta) + (64 << 20)) { prev = r.meta; S0 = h.getSize(); mode = 'append'; }
+      else { h.close(); h = null; }
+    } catch { try { h?.close(); } catch {} h = null; }
+  }
+  if (!h) { tmp = `${FILE}.${id}.part`; h = await openFile(tmp, true); h.truncate(0); }
+  let at = S0, closed = false;
+  const out = (b) => { const t = now(); for (let w = 0; w < b.length;) { const n = h.write(b.subarray(w), { at: at + w }); if (!n) throw new Error('OPFS wrote nothing (is the disk full?)'); w += n; } at += b.length; P.writeMs += now() - t; };
+  const stats = { raw: 0, packed: 0, written: 0, reused: 0, zero: 0 };
+  try {
+    if (!prev) out(new TextEncoder().encode(MAGIC));
+    // one block: reused from the previous generation when its hash is the same, else compressed (in order: a window of K in flight)
+    const prevUnits = prev?.mem.units;
+    const units = new Array(Math.ceil(size / unit)), pend = [];
+    const drain = async () => {
+      const t = now(), [i, p] = pend.shift(), r = await p; P.waitMs += now() - t;
+      if (r.z === undefined) { units[i] = r.same; return; }
+      units[i] = [r.h, at, r.z.length, r.zh]; out(r.z); stats.packed += r.z.length; stats.written++;
+    };
+    const tLoop = now();
+    for (let i = 0; i < units.length; i++) {
+      const a = i * unit, n = Math.min(unit, size - a), tc = now();
+      const b = new Uint8Array(n); b.set(u8.subarray(a, a + n));   // (WebCrypto and the streams refuse views of a shared memory)
+      P.copyMs += now() - tc;
+      pend.push([i, (async () => {
+        const th = now(), hh = await sha16(b); P.hashMs += now() - th;
+        if (hh === await zeroHash(n)) { stats.zero++; return { same: 0 }; }
+        const old = prevUnits?.[i];
+        if (old && old[0] === hh) { stats.reused++; return { same: old }; }
+        stats.raw += n;
+        const tp = now(), z = await cdc.compress(b); P.packMs += now() - tp;
+        const tz = now(), zh = await sha16(z); P.hashMs += now() - tz;   // of the stored bytes: openMachine checks every block with it before anything is restored
+        return { h: hh, z, zh };
+      })()]);
+      while (pend.length >= K) await drain();
+    }
+    while (pend.length) await drain();
+    P.loopMs = now() - tLoop;
+    // a part (JIT modules, the GPU's state) by the same rules
+    const part = async (b, old) => {
+      const th = now(), hh = await sha16(b); P.hashMs += now() - th;
+      if (old && old.h === hh && old.n === b.length) { stats.reused++; return old; }
+      const tp = now(), z = await cdc.compress(b); P.packMs += now() - tp;
+      const r = { n: b.length, off: at, z: z.length, h: hh, zh: await sha16(z) }; out(z); stats.packed += z.length; stats.written++; return r;
+    };
+    let jit = null;
+    if (state.jit?.length) {
+      const t = now(), recs = [];
+      for (const [slot, bytes] of state.jit) { const hd = new Uint8Array(8), d = new DataView(hd.buffer); d.setUint32(0, slot >>> 0, true); d.setUint32(4, bytes.length, true); recs.push(hd, bytes); }
+      const all = new Uint8Array(recs.reduce((x, r) => x + r.length, 0));
+      let o = 0; for (const r of recs) { all.set(r, o); o += r.length; }
+      jit = { count: state.jit.length, ...(await part(all, prev?.jit)) };
+      P.jitMs = now() - t;
+    }
+    let gpu = null;
+    if (state.gpu) {   // its textures are read back one after another, as they are written
+      const t = now(), oldp = prev?.gpu?.parts ?? [];
+      gpu = { parts: [] };
+      const add = async (b) => { b = b.buffer instanceof SharedArrayBuffer ? b.slice() : b; gpu.parts.push(await part(b, oldp[gpu.parts.length])); };
+      await add(new TextEncoder().encode(state.gpu.json));
+      for (const b of state.gpu.blobs) await add(b);
+      for (const it = state.gpu.textures(); ;) { const r = await it.next(); if (r.done) break; await add(r.value); }
+      gpu.ms = Math.round(now() - t); P.gpuMs = gpu.ms;
+    }
+    const th = now();
+    const meta = { ...state.meta, snap: FORMAT, id, codec: cdc.name, hash: hash.name, mem: { unit, size, sha: await memSha(size, unit, units), units }, jit, gpu, planes: planesToJson(state.planes), disk, stamp, extra };
+    const header = new TextEncoder().encode(JSON.stringify(meta)), len = new Uint8Array(4), sum = fastHash();
+    new DataView(len.buffer).setUint32(0, header.length, true); sum.update(header);
+    out(header); out(len); out(sum.digest());
+    P.headerMs = now() - th;
+    const tf = now(); h.flush(); h.close(); closed = true; P.flushMs = now() - tf;
+    if (tmp) { await dir.removeEntry(FILE).catch(() => {}); await (await dir.getFileHandle(tmp)).move(FILE); }
+    for (const k in P) P[k] = Math.round(P[k]);
+    return { ...stats, bytes: at, ms: now() - t0, id, mode, unit, codec: cdc.name, par: K, phases: P, live: liveBytes(meta) };
   } catch (e) {
-    if (!closed) try { h.close(); } catch {}
-    await dir.removeEntry(tmp).catch(() => {});
+    if (!closed) { try { if (!tmp) h.truncate(S0); } catch {} try { h.close(); } catch {} }
+    if (tmp) await dir.removeEntry(tmp).catch(() => {});
     throw e;
   }
 }
@@ -80,8 +193,76 @@ export async function saveMachine(state, { stamp, extra, disk }) {
 export async function openMachine({ stamp, disk }) {
   let h;
   try { h = await openFile(FILE, false); } catch (e) { return { refused: e.name === 'NotFoundError' ? 'no snapshot' : `cannot open it: ${e.message}` }; }
-  const src = asSource(h), r = checkSnapshot(src, { codec, hash, stamp, disk: (meta) => (meta.disk ? disk(meta.disk) : 'it was saved without a disk') });
-  if (r.refused) { h.close(); return r; }
+  const src = asSource(h), r = readMeta(src);
+  const bad = r.refused || (r.meta.codec in codecs ? null : `codec ${r.meta.codec}`) || (() => { const b = stampMismatch(r.meta.stamp, stamp); return b ? `another machine (${b})` : null; })()
+    || (r.meta.disk ? disk(r.meta.disk) : 'it was saved without a disk');
+  if (bad) { h.close(); return { refused: bad }; }
+  // every stored block against its checksum, K at a time, before the caller changes anything (the disk, the memory): a damaged file is refused here
+  const t = now(), K = par(), m = r.meta, blocks = [...m.mem.units.filter(Boolean), ...(m.jit ? [[m.jit.h, m.jit.off, m.jit.z, m.jit.zh]] : []), ...(m.gpu?.parts.map((p) => [p.h, p.off, p.z, p.zh]) ?? [])];
+  try {
+    if (await memSha(m.mem.size, m.mem.unit, m.mem.units) !== m.mem.sha) throw new Error('the memory manifest is damaged');
+    let next = 0;
+    await Promise.all(Array.from({ length: Math.min(K, blocks.length) }, async () => {
+      for (let i = next++; i < blocks.length; i = next++) {
+        const e = blocks[i], b = src.read(e[2], e[1]);
+        if (await sha16(b) !== e[3]) throw new Error(`a stored block (at ${e[1]}) differs from its checksum`);
+      }
+    }));
+  } catch (e) { h.close(); return { refused: `damaged (${e.message}); not restored` }; }
+  restorePhases.verifyMs = Math.round(now() - t);
   return { meta: r.meta, src, close: () => h.close() };
 }
 export async function removeMachine() { const dir = await navigator.storage.getDirectory(); await dir.removeEntry(FILE).catch(() => {}); }
+
+export const savedBytes = (meta) => meta.mem.units.reduce((a, u, i) => a + (u ? Math.min(meta.mem.unit, meta.mem.size - i * meta.mem.unit) : 0), 0);
+export const restorePhases = {};   // the last restore's timings (readMs, unpackMs, hashMs, copyMs, loopMs)
+
+// for createKernel().restore(meta, writeMemory): fills the fresh memory unit by unit, K at a time (read, inflate and hash are native and
+// overlap); every unit is checked against its hash, then the manifest against the memory identity. Returns a Promise.
+export function memoryWriter(src, meta, { par: kk } = {}) {
+  return async (u8) => {
+    const { unit, size, units } = meta.mem, d = codecs[meta.codec], K = par({ par: kk }), P = { readMs: 0, unpackMs: 0, hashMs: 0, copyMs: 0 };
+    if (u8.byteLength < size) throw new Error(`the memory is ${u8.byteLength} bytes, the saved one ${size}`);
+    if (await memSha(size, unit, units) !== meta.mem.sha) throw new Error('the memory manifest is damaged');
+    const t0 = now(), pend = new Set();
+    for (let i = 0; i < units.length; i++) {
+      const e = units[i]; if (!e) continue;
+      const task = (async () => {
+        let t = now(); const z = src.read(e[2], e[1]); P.readMs += now() - t;
+        t = now(); const b = await d.decompress(z); P.unpackMs += now() - t;
+        const n = Math.min(unit, size - i * unit);
+        if (b.length !== n) throw new Error(`unit ${i}: ${b.length} bytes, expected ${n}`);
+        t = now(); const hh = await sha16(b); P.hashMs += now() - t;
+        if (hh !== e[0]) throw new Error(`unit ${i} differs from the saved one (damaged file)`);
+        t = now(); u8.set(b, i * unit); P.copyMs += now() - t;
+      })();
+      const w = task.then(() => pend.delete(w)); pend.add(w);
+      if (pend.size >= K) await Promise.race(pend);   // (a failed task rejects here, or at the final await)
+    }
+    await Promise.all(pend);
+    P.loopMs = now() - t0;
+    for (const k in P) P[k] = Math.round(P[k]);
+    Object.assign(restorePhases, P);
+  };
+}
+
+// the saved JIT modules ([slot, bytes] pairs) or null
+export async function readJit(src, meta) {
+  if (!meta.jit) return null;
+  const j = meta.jit, b = await codecs[meta.codec].decompress(src.read(j.z, j.off));
+  if (await sha16(b) !== j.h) throw new Error('the JIT modules are damaged');
+  const v = new DataView(b.buffer, b.byteOffset, b.length), out = [];
+  for (let p = 0; p < b.length;) { const len = v.getUint32(p + 4, true); out.push([v.getUint32(p, true), b.subarray(p + 8, p + 8 + len)]); p += 8 + len; }
+  return out;
+}
+
+// the host GPU's state for gpu.load(): { json, blob(i), close() } or null
+export async function readGpu(src, meta) {
+  if (!meta.gpu) return null;
+  const all = await Promise.all(meta.gpu.parts.map(async (p) => {
+    const b = await codecs[meta.codec].decompress(src.read(p.z, p.off));
+    if (b.length !== p.n || await sha16(b) !== p.h) throw new Error('the GPU state is damaged');
+    return new Uint8Array(b.buffer.byteLength === b.length ? b.buffer : b.buffer.slice(b.byteOffset, b.byteOffset + b.length));   // (a buffer of its own: typed arrays are made over it)
+  }));
+  return { json: new TextDecoder().decode(all[0]), blob: (i) => all[i + 1], close() { all.length = 0; } };
+}
