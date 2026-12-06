@@ -4,12 +4,17 @@
 // shared: BigInt64Array(1) on a SharedArrayBuffer; base: CPU 0's clockBase(), sent to the others.
 export const clockBase = () => performance.timeOrigin + performance.now();
 export function makeClock({ shared, base, skew = () => 0n }) {
+  const originDelta = performance.timeOrigin - base;
   return () => {
-    const now = BigInt(Math.floor((performance.timeOrigin + performance.now() - base) * 24000)) + skew();
+    const raw = BigInt(Math.floor((originDelta + performance.now()) * 24000));
+    const sk = skew();
+    const now = sk === 0n ? raw : raw + sk;
+    let last = Atomics.load(shared, 0);
     for (;;) {
-      const last = Atomics.load(shared, 0);
       if (now <= last) return last;
-      if (Atomics.compareExchange(shared, 0, last, now) === last) return now;
+      const prev = Atomics.compareExchange(shared, 0, last, now);
+      if (prev === last) return now;
+      last = prev;
     }
   };
 }

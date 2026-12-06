@@ -65,7 +65,7 @@ EMU=$(python3 "$ROOT/tools/xnu-link/export_addr.py" "$OUT/xnu-noasync.wasm" xnu_
 # (no --stack-first: that put kwemu's stack at 0..256 KiB of the shared memory,
 # over the kernel's read-only data; kwemu_layout.py fails the build if it happens)
 zig wasm-ld -mwasm64 --no-entry --import-memory --global-base="$EMU" -z stack-size=262144 --export-table --export=__data_end \
-  $(for f in kw_cpu_init kw_run kw_set_pgd kw_flush_tlb_all kw_flush_tlb_range kw_clear_reservation \
+  $(for f in kw_cpu_init kw_run kw_set_pgd kw_flush_tlb_all kw_flush_tlb_range kw_clear_reservation kw_code_changed \
       kw_abi_version kw_set_pac_keys kw_set_tpidrro kw_set_counter kw_set_isa kw_isa_supported kw_host_reset; do echo "--export=$f"; done) \
   --export-if-defined=kw_debug_stats --export-if-defined=kw_debug_counts --export-if-defined=kw_debug_cpu_of_jit_buf --export-if-defined=kw_flush_tlb_range_pgd \
   "$KWEMU_O" -o "$OUT/kwemu64.wasm"

@@ -69,9 +69,11 @@ extern struct ledger_template task_ledger_template;   /* xnu-12377.121: a static
 extern ledger_template_t task_ledger_template;
 #endif
 
-/* the CPU emulator's TLB and address space (wasm_user.c: kw_flush_tlb_range / kw_set_pgd) */
+/* the CPU emulator's TLB and address space (wasm_user.c: kw_flush_tlb_range / kw_set_pgd / kw_code_changed) */
 extern void xnu_wasm_user_tlb_flush(uint64_t root, uint64_t start, uint64_t end);
 extern void xnu_wasm_user_set_root(uint64_t root);
+extern void xnu_wasm_user_code_changed(void);
+extern void xnu_wasm_user_code_write_hint(void);
 #define xnu_host_user_tlb_flush xnu_wasm_user_tlb_flush
 #define xnu_host_user_set_root  xnu_wasm_user_set_root
 
@@ -392,12 +394,18 @@ extern void xnu_smp_pte_fence(void);
  * needs no fence of its own because its data address comes from the entry it loaded (an address dependency).
  */
 static inline uint64_t
+sv_make_raw(uint64_t addr, uint64_t bits)
+{
+	return ((addr >> 12) << SV_PPN_SHIFT) | bits;
+}
+
+static inline uint64_t
 sv_make(uint64_t addr, uint64_t bits)
 {
 #if XNU_WASM_SMP
 	xnu_smp_pte_fence();
 #endif
-	return ((addr >> 12) << SV_PPN_SHIFT) | bits;
+	return sv_make_raw(addr, bits);
 }
 
 /* 4 KiB page-table pages, carved from 16 KiB vm_pages that the pmap keeps */
@@ -524,12 +532,18 @@ sv_prot_bits(vm_prot_t prot)
 	return b;
 }
 
+/*
+ * A 16 KiB XNU page is always 4 contiguous 4 KiB entries (pte[0..3]) in one
+ * Sv48 leaf table (512 entries = 128 XNU pages): walk once and issue one SMP fence.
+ */
 static void
-user_write_ptes(pmap_t pmap, vm_map_offset_t va, vm_offset_t home, uint64_t bits)
+user_write_ptes_at(uint64_t *pte, vm_offset_t home, uint64_t bits)
 {
+#if XNU_WASM_SMP
+	xnu_smp_pte_fence();
+#endif
 	for (unsigned i = 0; i < SV_SUBPAGES; i++) {
-		uint64_t *pte = sv_walk(pmap, va + (i << 12), true);
-		*pte = sv_make(home + (i << 12), bits);
+		pte[i] = sv_make_raw(home + (i << 12), bits);
 	}
 }
 
@@ -545,14 +559,22 @@ static void
 pv_break(ppnum_t pn)
 {
 	struct wasm_pgmeta *m = pgmeta(pn);
+	bool had_x = false;
 	for (struct wasm_pv *pv = m->pv; pv; pv = pv->next) {
-		for (unsigned i = 0; i < SV_SUBPAGES; i++) {
-			uint64_t *pte = sv_walk(pv->pmap, pv->va + (i << 12), false);
-			if (pte && (*pte & SV_V)) {
-				*pte = (*pte & ~SV_V) | SV_MOVING;
+		uint64_t *pte = sv_walk(pv->pmap, pv->va, false);
+		if (pte) {
+			for (unsigned i = 0; i < SV_SUBPAGES; i++) {
+				uint64_t e = pte[i];
+				if (e & SV_V) {
+					had_x |= (e & SV_X) != 0;
+					pte[i] = (e & ~SV_V) | SV_MOVING;
+				}
 			}
 		}
 		user_flush(pv->pmap, pv->va, pv->va + PAGE_SIZE);
+	}
+	if (had_x) {
+		xnu_wasm_user_code_changed();
 	}
 }
 #endif
@@ -563,28 +585,48 @@ pv_retarget(ppnum_t pn)
 {
 	struct wasm_pgmeta *m = pgmeta(pn);
 	vm_offset_t home = page_home(pn);
+#if !XNU_WASM_SMP
+	bool had_x = false;
+#endif
 	for (struct wasm_pv *pv = m->pv; pv; pv = pv->next) {
 		bool was = false;
-		for (unsigned i = 0; i < SV_SUBPAGES; i++) {
-			uint64_t *pte = sv_walk(pv->pmap, pv->va + (i << 12), false);
+		uint64_t *pte = sv_walk(pv->pmap, pv->va, false);
+		if (pte) {
 #if XNU_WASM_SMP
-			if (pte && (*pte & (SV_V | SV_MOVING))) {
-				*pte = sv_make(home + (i << 12), (*pte & 0x3ff & ~SV_MOVING) | SV_V);
-				was = true;
+			xnu_smp_pte_fence();
+			for (unsigned i = 0; i < SV_SUBPAGES; i++) {
+				uint64_t e = pte[i];
+				if (e & (SV_V | SV_MOVING)) {
+					pte[i] = sv_make_raw(home + (i << 12), (e & 0x3ff & ~SV_MOVING) | SV_V);
+					was = true;
+				}
 			}
 #else
-			if (pte && (*pte & SV_V)) {
-				uint64_t to = sv_make(home + (i << 12), *pte & 0x3ff);
-				was |= *pte != to;
-				*pte = to;
+			for (unsigned i = 0; i < SV_SUBPAGES; i++) {
+				uint64_t e = pte[i];
+				if (e & SV_V) {
+					uint64_t to = sv_make_raw(home + (i << 12), e & 0x3ff);
+					if (e != to) {
+						was = true;
+						had_x |= (e & SV_X) != 0;
+						pte[i] = to;
+					}
+				}
 			}
 #endif
 		}
 		fl_count(FL_RETARGET, pv->pmap, pv->va, pv->va + PAGE_SIZE, was);
 #if !XNU_WASM_SMP       /* pv_break() has flushed, and an invalid entry is not cached */
-		user_flush(pv->pmap, pv->va, pv->va + PAGE_SIZE);
+		if (was) {
+			user_flush(pv->pmap, pv->va, pv->va + PAGE_SIZE);
+		}
 #endif
 	}
+#if !XNU_WASM_SMP
+	if (had_x) {
+		xnu_wasm_user_code_changed();
+	}
+#endif
 }
 
 static void
@@ -639,11 +681,13 @@ user_remove_page(pmap_t pmap, vm_map_offset_t va)
 		return false;
 	}
 	ppnum_t pn = home_to_pn((vm_offset_t)((*pte >> SV_PPN_SHIFT) << 12));
+	bool had_x = false;
 	for (unsigned i = 0; i < SV_SUBPAGES; i++) {
-		uint64_t *p = sv_walk(pmap, va + (i << 12), false);
-		if (p) {
-			*p = 0;
-		}
+		had_x |= (pte[i] & (SV_V | SV_X)) == (SV_V | SV_X);
+		pte[i] = 0;
+	}
+	if (had_x) {
+		xnu_wasm_user_code_changed();
 	}
 	pv_remove(pn, pmap, va);
 	return true;
@@ -885,26 +929,35 @@ pmap_enter_options_addr(pmap_t pmap, vm_map_offset_t v, pmap_paddr_t pa, vm_prot
 				user_remove_page(pmap, v);
 			}
 			pv_add(pn, pmap, v);
+			pte = sv_walk(pmap, v, true);
 		}
+		vm_offset_t home = page_home(pn);
+		uint64_t bits = sv_prot_bits(prot);
 		bool fl_changed = false;
+		bool dropped_x = false;
 		for (unsigned i = 0; i < SV_SUBPAGES; i++) {
-			uint64_t *q = sv_walk(pmap, v + (i << 12), true);
-			fl_changed |= (*q & SV_V) && *q != sv_make(page_home(pn) + (i << 12), sv_prot_bits(prot));
+			uint64_t cur = pte[i];
+			uint64_t want = sv_make_raw(home + (i << 12), bits);
+			if ((cur & SV_V) && cur != want) {
+				fl_changed = true;
+				if ((cur & SV_X) && !(bits & SV_X)) {
+					dropped_x = true;
+				}
+			}
 		}
-		user_write_ptes(pmap, v, page_home(pn), sv_prot_bits(prot));
+		user_write_ptes_at(pte, home, bits);
+		if (dropped_x) {
+			xnu_wasm_user_code_changed();
+		}
 		struct wasm_pgmeta *m = pgmeta(pn);
 		if (m) {
 			m->refmod |= VM_MEM_REFERENCED | ((prot & VM_PROT_WRITE) ? VM_MEM_MODIFIED : 0);
 		}
 		fl_count((prot & VM_PROT_EXECUTE) ? FL_ENTER_X : FL_ENTER, pmap, v, v + PAGE_SIZE, fl_changed);   /* executable: always flushed */
-#if XNU_WASM_SMP
 		/* an entry that was invalid is in no CPU's TLB (kwemu keeps no negative ones); executable: decoded code may be trusted */
 		if (fl_changed || (old != 0 && old != pn) || (prot & VM_PROT_EXECUTE)) {
 			user_flush(pmap, v, v + PAGE_SIZE);
 		}
-#else
-		user_flush(pmap, v, v + PAGE_SIZE);
-#endif
 	}
 	(void)flags;
 	PMAP_UNLOCK();
@@ -952,7 +1005,9 @@ pmap_remove_options(pmap_t pmap, vm_map_offset_t s, vm_map_offset_t e, __unused 
 			va += PAGE_SIZE;
 		}
 		fl_count(FL_REMOVE, pmap, s, e, changed);
-		user_flush(pmap, s, e);
+		if (changed) {
+			user_flush(pmap, s, e);
+		}
 	}
 	PMAP_UNLOCK();
 }
@@ -976,28 +1031,46 @@ pmap_protect_options(pmap_t pmap, vm_map_offset_t s, vm_map_offset_t e, vm_prot_
 		return;   /* no kernel protection without an MMU */
 	}
 	bool fl_changed = false;
+	bool dropped_x = false;
 	PMAP_LOCK();
-	for (vm_map_offset_t va = trunc_page(s); va < e; va += 4096) {
+	for (vm_map_offset_t va = trunc_page(s); va < e;) {
 		vm_map_offset_t n = sv_next_mapped(pmap, va);
 		if (n != va) {
-			va = n - 4096;
+			va = n;
 			continue;
 		}
 		uint64_t *pte = sv_walk(pmap, va, false);
-		if (pte && (*pte & SV_V)) {
-			uint64_t keep = *pte & ~(SV_W | SV_X | SV_D);
-			if ((prot & VM_PROT_WRITE) && (*pte & SV_W)) {
-				keep |= SV_W | SV_D;
+		unsigned sub = (va + PAGE_SIZE <= e && (va & PAGE_MASK) == 0) ? SV_SUBPAGES : 1;
+		if (pte) {
+			for (unsigned i = 0; i < sub; i++) {
+				uint64_t cur = pte[i];
+				if (cur & SV_V) {
+					uint64_t keep = cur & ~(SV_W | SV_X | SV_D);
+					if ((prot & VM_PROT_WRITE) && (cur & SV_W)) {
+						keep |= SV_W | SV_D;
+					}
+					if ((prot & VM_PROT_EXECUTE) && (cur & SV_X)) {
+						keep |= SV_X;
+					}
+					if (cur != keep) {
+						fl_changed = true;
+						if ((cur & SV_X) && !(keep & SV_X)) {
+							dropped_x = true;
+						}
+						pte[i] = keep;
+					}
+				}
 			}
-			if ((prot & VM_PROT_EXECUTE) && (*pte & SV_X)) {
-				keep |= SV_X;
-			}
-			fl_changed |= *pte != keep;
-			*pte = keep;
 		}
+		va += (vm_map_offset_t)sub << 12;
+	}
+	if (dropped_x) {
+		xnu_wasm_user_code_changed();
 	}
 	fl_count(FL_PROTECT, pmap, s, e, fl_changed);
-	user_flush(pmap, s, e);
+	if (fl_changed) {
+		user_flush(pmap, s, e);
+	}
 	PMAP_UNLOCK();
 }
 
@@ -1029,15 +1102,19 @@ pmap_page_protect_options(ppnum_t pn, vm_prot_t prot, __unused unsigned int opti
 	} else if ((prot & VM_PROT_WRITE) == 0) {
 		for (struct wasm_pv *pv = m->pv; pv; pv = pv->next) {
 			bool was = false;
-			for (unsigned i = 0; i < SV_SUBPAGES; i++) {
-				uint64_t *pte = sv_walk(pv->pmap, pv->va + (i << 12), false);
-				if (pte && (*pte & SV_V)) {
-					was |= (*pte & (SV_W | SV_D)) != 0;
-					*pte &= ~(SV_W | SV_D);
+			uint64_t *pte = sv_walk(pv->pmap, pv->va, false);
+			if (pte) {
+				for (unsigned i = 0; i < SV_SUBPAGES; i++) {
+					if ((pte[i] & SV_V) && (pte[i] & (SV_W | SV_D))) {
+						was = true;
+						pte[i] &= ~(SV_W | SV_D);
+					}
 				}
 			}
 			fl_count(FL_PAGE_PROTECT, pv->pmap, pv->va, pv->va + PAGE_SIZE, was);
-			user_flush(pv->pmap, pv->va, pv->va + PAGE_SIZE);
+			if (was) {
+				user_flush(pv->pmap, pv->va, pv->va + PAGE_SIZE);
+			}
 		}
 	}
 	PMAP_UNLOCK();
@@ -1090,6 +1167,9 @@ xnu_wasm_user_ptr(pmap_t pmap, vm_map_offset_t va, bool write)
 	uint64_t e = *pte;
 	if (!(e & SV_V) || !(e & SV_U) || !(e & (write ? SV_W : SV_R))) {
 		return NULL;
+	}
+	if (write && (e & SV_X)) {
+		xnu_wasm_user_code_write_hint();
 	}
 	return (void *)(uintptr_t)(((e >> SV_PPN_SHIFT) << 12) | (va & 0xfff));
 }
@@ -1203,11 +1283,13 @@ pmap_clear_refmod_options(ppnum_t pn, unsigned int mask, __unused unsigned int o
 		if (mask & VM_MEM_MODIFIED) {
 			for (struct wasm_pv *pv = m->pv; pv; pv = pv->next) {
 				bool hit = false;
-				for (unsigned i = 0; i < SV_SUBPAGES; i++) {
-					uint64_t *pte = sv_walk(pv->pmap, pv->va + (i << 12), false);
-					if (pte && (*pte & SV_V) && (*pte & SV_W)) {
-						*pte &= ~(SV_W | SV_D);
-						hit = true;
+				uint64_t *pte = sv_walk(pv->pmap, pv->va, false);
+				if (pte) {
+					for (unsigned i = 0; i < SV_SUBPAGES; i++) {
+						if ((pte[i] & SV_V) && (pte[i] & SV_W)) {
+							pte[i] &= ~(SV_W | SV_D);
+							hit = true;
+						}
 					}
 				}
 				if (hit) {
@@ -1596,6 +1678,7 @@ pmap_nest(pmap_t grand, pmap_t subord, addr64_t vstart, uint64_t size)
 		grand->nested_region_size = e0 - s0;
 	}
 	PMAP_UNLOCK();
+	xnu_wasm_user_code_changed();
 	fl_count(FL_NEST, grand, vstart, end, true);
 	user_flush(grand, vstart, end);
 	return KERN_SUCCESS;
@@ -1658,6 +1741,7 @@ pmap_unnest_options(pmap_t grand, addr64_t vaddr, uint64_t size, __unused unsign
 		grand->nested_pmap = PMAP_NULL;   /* fully unnested */
 	}
 	PMAP_UNLOCK();
+	xnu_wasm_user_code_changed();
 	fl_count(FL_UNNEST, grand, s, e, true);
 	user_flush(grand, s, e);
 	return KERN_SUCCESS;

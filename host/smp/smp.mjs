@@ -6,6 +6,7 @@ import { SmpArea, G, IRQ, CPU0, CPU_SIZE, C, MAX_CPUS } from './layout.mjs';
 import { makeClock, clockBase } from './clock.mjs';
 import { RpcSet, rpcBuffer, CPU0_CALLS } from './rpc.mjs';
 import { CpuPool } from './cpus.mjs';
+import { funcSigCodes } from '../wasmsig.mjs';
 
 // a host call in XNU_SMP_HOST_UNLOCKED made without the lock only when this says so: gpu_submit only as XNUWasmGPU's doorbell
 // (externalMethod: a user client's thread; an arena), not for its range calls (arena 0), which come with IOKit locks held
@@ -22,15 +23,18 @@ export class Smp {
     this.ctl = new Int32Array(this.shared.ctl);
     this.snap = new Int32Array(this.shared.snap, 0, 64);
     this.epoch = 0;
-    this.rpc = new RpcSet(this.shared.rpc, CPU0_CALLS, (t) => this.log(t));
+    const rpcTrace = o.env?.XNU_RPC_TRACE !== undefined ? o.env.XNU_RPC_TRACE === '1' : undefined;
+    this.rpc = new RpcSet(this.shared.rpc, CPU0_CALLS, (t) => this.log(t), null, rpcTrace);
     // host calls made without the kernel lock (XNU_SMP_HOST_UNLOCKED: a comma list, '' for none); see hook()
-    this.unlockedCalls = new Set((o.env?.XNU_SMP_HOST_UNLOCKED ?? 'disk_read,disk_write').split(',').filter(Boolean));
+    this.unlockedCalls = new Set((o.env?.XNU_SMP_HOST_UNLOCKED ?? 'disk_read,disk_write,disk_readv,disk_writev').split(',').filter(Boolean));
     this.imports = o.memory ? { env: { memory: o.memory } } : {};
     this.area = null; this.started = false; this.pool = null; this.stopped = null;
     const clock = makeClock({ shared: new BigInt64Array(this.shared.clock), base: this.shared.base, skew: () => this.area?.skew ?? 0n });
     this.now24MHz = () => Number(clock());
+    this.now24MHzBig = clock;
     this.sysregOptions = {
       cpu: this.cpu,
+      now24MHzBig: clock,
       irqLine: () => this.area !== null && (this.area.pending(this.cpu) & (IRQ.IPI | IRQ.IPI_DEFER | IRQ.DEVICE)) !== 0,
       onDeadline: (d) => { if (this.area) Atomics.store(this.area.i64, (CPU0 + this.cpu * CPU_SIZE + C.deadline) / 8, d ?? NONE); },
     };
@@ -109,18 +113,34 @@ export class Smp {
     const held = cur.c.reduce((a, v, c) => a + v[3] - (l?.c[c][3] ?? 0), 0);
     return `held ${(100 * held / dt).toFixed(0)} % | ` + cur.c.map((v, c) => { const p = v.map((x, i) => (100 * (x - (l?.c[c][i] ?? 0))) / dt); return `cpu${c} user ${p[0].toFixed(0)} lock ${p[1].toFixed(0)} idle ${p[2].toFixed(0)} kernel ${(100 - p[0] - p[1] - p[2]).toFixed(0)}`; }).join(' | ');
   }
+  // Compile xnu-cpu.wasm and kwemu-cpu.wasm once on CPU 0 so secondary Workers share the compiled
+  // WebAssembly.Module instead of copying ~28 MiB and recompiling per CPU. Can run in parallel with CPU 0's own compile.
+  precompile() {
+    if (this.cpu !== 0 || this.ncpus < 2 || !this.others) return null;
+    if (!this._compiledOthers) {
+      const o = this.others;
+      if (o.kernel instanceof WebAssembly.Module && !o.kernelSigs) throw new Error('smp: kernelSigs is required when others.kernel is a precompiled WebAssembly.Module');
+      const sigs = o.kernelSigs ?? funcSigCodes(o.kernel);
+      this._compiledOthers = Promise.all([
+        o.kernel instanceof WebAssembly.Module ? o.kernel : WebAssembly.compile(o.kernel),
+        o.kwemu instanceof WebAssembly.Module ? o.kwemu : WebAssembly.compile(o.kwemu),
+      ]).then(([kernel, kwemu]) => ({ ...o, kernel, kwemu, kernelSigs: sigs }));
+    }
+    return this._compiledOthers;
+  }
   // CPU 0, before boot(): a Worker for each other CPU, instantiated and waiting. (Not from cpu_start(): CPU 0 is in the kernel then, and its
   // event loop does not turn.)
   async startOthers() {
     this.started = true;
     if (this.ncpus < 2) return;
+    const compiled = await this.precompile();
     this.pool = new CpuPool({
       entry: new URL('./kernel-cpu.mjs', import.meta.url),
-      payload: { ...this.others, ncpus: this.ncpus, memory: this.memory, shared: this.shared },
+      payload: { ...compiled, ncpus: this.ncpus, memory: this.memory, shared: this.shared },
       onError: (cpu, e) => { this.log(`smp: cpu ${cpu}: ${e.stack ?? e.message}`); Atomics.store(this.ctl, DEAD + cpu, 1); },
     });
-    for (let c = 1; c < this.ncpus; c++) await this.pool.start(c);
-    while (![...Array(this.ncpus).keys()].slice(1).every((c) => Atomics.load(this.ctl, READY + c) || Atomics.load(this.ctl, DEAD + c))) await new Promise((r) => setTimeout(r, 5));
+    await Promise.all([...Array(this.ncpus - 1)].map((_, i) => this.pool.start(i + 1)));
+    while (![...Array(this.ncpus).keys()].slice(1).every((c) => Atomics.load(this.ctl, READY + c) || Atomics.load(this.ctl, DEAD + c))) await new Promise((r) => setTimeout(r, 1));
     this.check();
     this.log(`smp: ${this.ncpus} CPUs (${this.ncpus - 1} Workers ready)`);
   }

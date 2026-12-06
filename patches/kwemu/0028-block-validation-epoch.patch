@@ -1,0 +1,315 @@
+diff --git a/src/a64/state.zig b/src/a64/state.zig
+index 6ce4b09..a7229f8 100644
+--- a/src/a64/state.zig
++++ b/src/a64/state.zig
+@@ -85,8 +85,10 @@ pub const Priv = extern struct {
+     /// memory only cpu-relative (jit/emit.zig `poll`). Set by kw_cpu_init
+     /// and kw_host_reset (tier.epochInit).
+     epoch_ptr: u64 = 0,
+-    /// This CPU's validation epoch (kwemu.Cpu.codeChanged; aot.validate). Starts at 0 and only grows.
+-    code_epoch: u64 = 0,
++    /// This CPU's validation epoch (kwemu.Cpu.codeChanged; aot.validate, kwemu.lookupSlow). Starts at 1 and only grows.
++    code_epoch: u64 = 1,
++    /// Upper 32 bits of (code_epoch + valid_epoch) currently stored in blocks[*].jx.vep.
++    vep_hi: u32 = 0,
+     /// How the last kw_run that ended for an interrupt or the budget saw
+     /// it (tier.StopTier), and the start pc of the block that ran just
+     /// before (of a compiled region, the member it left from, which the
+diff --git a/src/a64/tier_tests.zig b/src/a64/tier_tests.zig
+index 09c0bda..b176ba1 100644
+--- a/src/a64/tier_tests.zig
++++ b/src/a64/tier_tests.zig
+@@ -219,9 +219,15 @@ test "a64 tier: kernel rewrite + flush, COW copy, set_pgd, and a rewrite made vi
+     m.map(0x10000, pa2, R | X); // flushes
+     put(&m, 0x10000, 3);
+     try t.expectEqual(@as(u64, 3), try go(&m));
+-    // set_pgd drops everything (same table here).
++    // set_pgd drops TLB translations; with -Dkwemu-epoch the decoded block stays
++    // valid until kw_code_changed / flush / IC IVAU (same frame, no maintenance).
+     put(&m, 0x10000, 4);
+     kwemu.setPgd(m.cpu, m.root);
++    if (@import("kwemu_options").epoch) {
++        try t.expectEqual(@as(u64, 3), try go(&m));
++        tier.bumpValidEpoch();
++        kwemu.setPgd(m.cpu, m.root);
++    }
+     try t.expectEqual(@as(u64, 4), try go(&m));
+     // Without a flush, the decoded block stays (as on hardware without
+     // IC IVAU); the guest's IC IVAU of the line makes it visible.
+@@ -1559,3 +1565,117 @@ test "a64 jit aot epoch: marks dropped by a cache reset are set again, so a gues
+     try epochRun(&m, ep_code);
+     try t.expectEqual(@as(u64, 2), m.regs.x[0]);
+ }
++
++test "a64 jit aot epoch: marks dropped by nursery reset invalidate chain_gen and are set again" {
++    if (!(jc.enabled and options.aot)) return error.SkipZigTest;
++    var m = try Machine.init(t.allocator);
++    defer m.deinit();
++    const mem = try t.allocator.alloc(u8, 48 << 20);
++    defer t.allocator.free(mem);
++    _ = try epochSetup(&m, mem, R | W | X);
++    m.code(0x30000, &.{ A.svc });
++    try epochRun(&m, ep_code);
++    try t.expectEqual(@as(u64, 1), m.regs.x[0]);
++    // Trigger resetNursery() (without resetCache or setPgd): clearMarks() must bump both code_epoch and chain_gen
++    // so the AOT entry cannot bypass re-validation (and re-marking) via chain_gen.
++    const e0 = m.cpu.priv.a64.code_epoch;
++    const g0 = m.cpu.priv.chain_gen;
++    m.cpu.priv.ops_used = m.cpu.priv.nursery;
++    m.regs.pc = 0x30000;
++    try expectEv(&m, mach.EV_SYSCALL, m.run(100));
++    try t.expect(m.cpu.priv.a64.code_epoch != e0);
++    try t.expect(m.cpu.priv.chain_gen != g0);
++    try epochRun(&m, ep_code);
++    try t.expectEqual(@as(u64, 1), m.regs.x[0]);
++    try epochRun(&m, ep_code + 0x200); // guest store over f's first word: addi x0, x0, 2
++    try epochRun(&m, ep_code);
++    try t.expectEqual(@as(u64, 2), m.regs.x[0]);
++}
++
++test "a64 tier block epoch: setPgd fast revalidation, kw_code_changed, and frame distinction" {
++    var m = try Machine.init(t.allocator);
++    defer m.deinit();
++    const pa1 = m.frame();
++    const pa2 = m.frame();
++    const root_a = m.root;
++    const root_b = m.frame();
++    const put = struct {
++        fn f(mm: *Machine, pa: u64, imm: u32) void {
++            const w = [_]u32{ A.addi(0, 0, imm), A.svc };
++            @memcpy(mm.bytes(pa)[0..8], std.mem.sliceAsBytes(&w));
++        }
++    }.f;
++    const go = struct {
++        fn f(mm: *Machine) !u64 {
++            mm.regs.x[0] = 0;
++            mm.regs.pc = 0x10000;
++            try expectEv(mm, mach.EV_SYSCALL, mm.run(100));
++            return mm.regs.x[0];
++        }
++    }.f;
++    put(&m, pa1, 11);
++    put(&m, pa2, 22);
++    m.setPte(0x10000, pa1, R | X);
++    m.root = root_b;
++    m.setPte(0x10000, pa2, R | X);
++    m.root = root_a;
++    m.cpu.flushAll();
++
++    // Decode pa1 under root_a.
++    try t.expectEqual(@as(u64, 11), try go(&m));
++    // Rewrite pa1 in memory without maintenance, switch to same root_a:
++    // with epoch=true, fast path trusts the cached block (11); with epoch=false, re-reads (33).
++    put(&m, pa1, 33);
++    kwemu.setPgd(m.cpu, root_a);
++    try t.expectEqual(@as(u64, if (@import("kwemu_options").epoch) 11 else 33), try go(&m));
++    // Another address space with a different frame at the same VA must never hit pa1's block.
++    m.root = root_b;
++    kwemu.setPgd(m.cpu, root_b);
++    try t.expectEqual(@as(u64, 22), try go(&m));
++    // Kernel notifies kw_code_changed(), switch back to root_a: must see 33.
++    tier.bumpValidEpoch();
++    m.root = root_a;
++    kwemu.setPgd(m.cpu, root_a);
++    try t.expectEqual(@as(u64, 33), try go(&m));
++}
++
++test "a64 tier block epoch: guest store still seen after resetCache, resetNursery, and setPgd" {
++    var m = try Machine.init(t.allocator);
++    defer m.deinit();
++    const pa = m.frame();
++    m.map(0x10000, pa, R | W | X);
++    m.code(0x20000, &.{
++        A.movz(9, 1, 1), // x9 = 0x10000
++        A.movz(1, @truncate(A.addi(0, 0, 42) & 0xffff), 0),
++        A.movk(1, @truncate(A.addi(0, 0, 42) >> 16), 1),
++        A.strw(1, 9, 0),
++        A.svc,
++    });
++    m.code(0x30000, &.{ A.svc });
++    const w = [_]u32{ A.addi(0, 0, 5), A.svc };
++    @memcpy(m.bytes(pa)[0..8], std.mem.sliceAsBytes(&w));
++    m.regs.x[0] = 0;
++    m.regs.pc = 0x10000;
++    try expectEv(&m, mach.EV_SYSCALL, m.run(100));
++    try t.expectEqual(@as(u64, 5), m.regs.x[0]);
++    // Exercise resetCache, nursery overflow (clearMarks), and setPgd: block must re-mark before guest store.
++    m.cpu.resetCache();
++    m.regs.x[0] = 0;
++    m.regs.pc = 0x10000;
++    try expectEv(&m, mach.EV_SYSCALL, m.run(100));
++    try t.expectEqual(@as(u64, 5), m.regs.x[0]);
++    m.cpu.priv.ops_used = m.cpu.priv.nursery;
++    m.regs.pc = 0x30000;
++    try expectEv(&m, mach.EV_SYSCALL, m.run(100));
++    kwemu.setPgd(m.cpu, m.root);
++    m.regs.x[0] = 0;
++    m.regs.pc = 0x10000;
++    try expectEv(&m, mach.EV_SYSCALL, m.run(100));
++    try t.expectEqual(@as(u64, 5), m.regs.x[0]);
++    m.regs.pc = 0x20000;
++    try expectEv(&m, mach.EV_SYSCALL, m.run(100));
++    m.regs.x[0] = 0;
++    m.regs.pc = 0x10000;
++    try expectEv(&m, mach.EV_SYSCALL, m.run(100));
++    try t.expectEqual(@as(u64, 42), m.regs.x[0]);
++}
+diff --git a/src/emu/jitcore.zig b/src/emu/jitcore.zig
+index 335f567..dab878c 100644
+--- a/src/emu/jitcore.zig
++++ b/src/emu/jitcore.zig
+@@ -220,16 +220,19 @@ inline fn chainIndex(pc: u64) usize {
+     return @intCast(((pc >> 2) ^ (pc >> chain_hash)) & (chain_n - 1));
+ }
+ 
+-/// Per-block fields. Empty without the JIT, so the default build keeps the
+-/// block layout it always had.
++/// Per-block fields. Holds the validation-epoch memo (`vep`, kwemu.zig lookupSlow)
++/// in the spare 32-bit slot so JIT blocks stay 64 bytes (one cache line).
+ pub const BlockState = if (enabled) extern struct {
+     /// never / countdown / compiled | ref_bit? | pool entry (see above).
+     st: u32 = never,
+-    unused: u32 = 0,
++    /// Packed validation epoch when this block's ops were decoded/validated (0 = none).
++    vep: u32 = 0,
+     /// (Priv.chain_gen << 32) | op when `run` last found the block valid
+     /// and entered its code (see `checkedEntry`).
+     key: u64 = 0,
+-} else extern struct {};
++} else extern struct {
++    vep: u32 = 0,
++};
+ 
+ /// JIT bookkeeping inside struct kw_cpu (empty without the JIT).
+ pub const State = if (enabled) extern struct {
+diff --git a/src/emu/kwemu.zig b/src/emu/kwemu.zig
+index 6a4b985..5e0c6d8 100644
+--- a/src/emu/kwemu.zig
++++ b/src/emu/kwemu.zig
+@@ -174,6 +174,7 @@ pub const Block = extern struct {
+ const Mark = extern struct { key: u64, mask: u64 };
+ 
+ pub const stats_on = @import("kwemu_options").stats;
++const epoch_on = @import("kwemu_options").epoch;
+ 
+ /// -Dkwemu-record: what runs, told to the host (tools/kwemu-aot). Blocks are
+ /// basic blocks then (no superblocks), counted one by one:
+@@ -399,12 +400,15 @@ pub const Cpu = extern struct {
+     // ---- TLB ------------------------------------------------------------------
+ 
+     pub fn flushAll(self: *Cpu) void {
+-        self.codeChanged();
++        self.priv.a64.code_epoch +%= 1;
++        const seen: [*]volatile u64 = &self.priv.exec_seen;
++        for (0..64) |i| seen[i] = 0;
+         self.flushAllKeep();
+     }
+ 
+     /// flushAll for an address-space switch (setPgd): every translation goes, but no mapping and no code content
+     /// changed, so the validation epoch stays (`codeChanged`); the chain generation moves as for any flush.
++    /// Keep `exec_seen` so a subsequent `flushRange` on a page whose block/AOT memo predates `setPgd` still bumps `code_epoch`.
+     pub fn flushAllKeep(self: *Cpu) void {
+         self.chainStale();
+         // Volatile stores: keep LLVM from turning this into a memset call.
+@@ -417,8 +421,6 @@ pub const Cpu = extern struct {
+             x[i].tag = invalid_tag;
+             x[i].gen = 0;
+         }
+-        const seen: [*]volatile u64 = &self.priv.exec_seen;
+-        for (0..64) |i| seen[i] = 0;
+         if (jc.enabled) jc.check(self);
+     }
+ 
+@@ -790,7 +792,6 @@ pub const Cpu = extern struct {
+     /// kw_set_isa, kw_host_reset, tests).
+     pub fn resetCache(self: *Cpu) void {
+         count(self, "resets", 1);
+-        self.codeChanged();
+         if (stats_on) for (&self.priv.blocks) |*b| a64_tier.axLost(self, b, true);
+         if (jc.enabled) jc.releaseAll(self);
+         // Volatile stores: no memset import in the wasm object.
+@@ -806,7 +807,7 @@ pub const Cpu = extern struct {
+     }
+ 
+     fn clearMarks(self: *Cpu) void {
+-        self.codeChanged(); // marked code stops being watched: whoever relied on the marks (aot.validate's fast path) must look again
++        self.codeChanged(); // marked code stops being watched: bump both code_epoch and chain_gen (resetNursery must force AOT/JIT re-validation to re-mark)
+         const ms: [*]volatile Mark = &self.priv.marks;
+         for (0..nmarks) |i| {
+             ms[i].key = 0;
+@@ -1049,17 +1050,48 @@ pub const Cpu = extern struct {
+         return self.lookupSlow(D, set, pc);
+     }
+ 
++    fn clearBlockVeps(self: *Cpu) void {
++        const bs: [*]volatile Block = &self.priv.blocks;
++        for (0..nblocks) |i| bs[i].jx.vep = 0;
++    }
++
++    inline fn blockEpochPack(self: *Cpu, gep: u64) u32 {
++        const full = self.priv.a64.code_epoch +% gep;
++        const hi: u32 = @truncate(full >> 32);
++        const lo: u32 = @truncate(full);
++        if (hi != self.priv.a64.vep_hi) {
++            self.clearBlockVeps();
++            self.priv.a64.vep_hi = hi;
++        }
++        return lo;
++    }
++
++    inline fn blockEpochHit(self: *const Cpu, vep: u32) bool {
++        if (!epoch_on or vep == 0) return false;
++        const full = self.priv.a64.code_epoch +% a64_tier.validEpochNow();
++        return @as(u32, @truncate(full >> 32)) == self.priv.a64.vep_hi and vep == @as(u32, @truncate(full));
++    }
++
+     noinline fn lookupSlow(self: *Cpu, comptime D: type, set: usize, pc: u64) D.LookupError!*Block {
+         count(self, "lookups_slow", 1);
+         try D.check(pc);
+         const host = try self.execHost(pc);
+         const gen = self.execGen(pc);
+         for (self.priv.blocks[set..][0..2]) |*b| {
+-            if (b.pc == pc and b.host == host and b.op != op_gone and D.validate(self, b)) {
+-                b.tgen = gen;
+-                self.markCode(host & ~page_mask, b.mask);
+-                count(self, "revalidated", 1);
+-                return b;
++            if (b.pc == pc and b.host == host and b.op != op_gone) {
++                if (self.blockEpochHit(b.jx.vep)) {
++                    b.tgen = gen;
++                    count(self, "revalidated", 1);
++                    return b;
++                }
++                const gep = if (epoch_on) a64_tier.validEpochAcquire() else 0;
++                if (D.validate(self, b)) {
++                    b.tgen = gen;
++                    self.markCode(host & ~page_mask, b.mask);
++                    if (epoch_on) b.jx.vep = self.blockEpochPack(gep);
++                    count(self, "revalidated", 1);
++                    return b;
++                }
+             }
+         }
+         count(self, "decoded", 1);
+@@ -1079,11 +1111,13 @@ pub const Cpu = extern struct {
+         if (stats_on) a64_tier.axDecode(self, b, pc, host);
+         if (stats_on and heat == jc.never) a64_tier.axLost(self, b, false);
+         if (jc.enabled) jc.drop(self, b); // its code belongs to the old contents
++        const gep = if (epoch_on) a64_tier.validEpochAcquire() else 0;
+         D.decode(self, b, pc, host);
+         b.tgen = gen;
+         b.jx = if (jc.enabled) jc.newBlock(self) else .{};
+         if (jc.enabled and heat != jc.never) b.jx.st = heat;
+         self.markCode(host & ~page_mask, b.mask);
++        if (epoch_on) b.jx.vep = self.blockEpochPack(gep);
+         return b;
+     }
+ 
+@@ -1132,6 +1166,7 @@ pub fn cpuInit(cpu: *Cpu) void {
+     for (from + @sizeOf(@FieldType(Priv, "ops")) / 8..cpu_size / 8) |i| words[i] = 0;
+     cpu.priv.hart = .{}; // no exclusive monitor open
+     cpu.priv.gen = 1;
++    cpu.priv.a64.code_epoch = 1;
+     cpu.priv.nursery = nops - ten_default;
+     cpu.priv.ten_mask = ten_default - 1;
+     cpu.flushAll();

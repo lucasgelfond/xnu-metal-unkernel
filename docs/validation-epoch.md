@@ -1,6 +1,6 @@
-# Validation epoch (patches/kwemu/0026, port/osfmk-wasm hooks)
+# Validation epoch (patches/kwemu/0026–0028, port/osfmk-wasm hooks)
 
-Status: written, **not built, not run** (the machine was reserved for timing). Prototype and measurement: `tools/kwemu-aot/ceiling-study.patch`,
+Status: **built, tested, and measured** (Apple Silicon MacBook Air, macOS 27.2.1, Node 24.12.0, Zig 0.16.0, LLVM 18.1.8; plus Linux Node 24 / Zig 0.16.0). Prototype and AOT replay measurement: `tools/kwemu-aot/ceiling-study.patch`,
 `docs/kwemu-ceiling.md` section 3 item 1, `work/rerun/results.txt` step2 (`epoch`: -6 % / -5 % / -14 % ns per guest instruction on q9 / ws / l3).
 
 ## 1. What is validated today
@@ -32,19 +32,28 @@ behind the memo, and the marks on them, are what the last full check saw.* Every
 An address-space switch does **not** move any epoch: it changes which frames a VA names, which the `sig` comparison sees, not what is in a frame. This is where
 the gain comes from (the same libsystem/dyld-cache function runs in every process, in the same frames).
 
+### Block Validation Epoch (`patches/kwemu/0028-block-validation-epoch.patch`)
+
+Patch `0028` extends the same validation-epoch invariant from AOT functions to decoded/JIT `Block` entries in `kwemu.zig:lookupSlow()`:
+
+* Each `Block` stores the packed lower 32 bits of `code_epoch +% valid_epoch` in the previously unused 32-bit slot `BlockState.vep` (zero bytes added; `Block` remains 64 bytes / one cache line), while `Priv.a64.vep_hi` tracks the upper 32 bits (clearing all `vep` slots on 32-bit wrap).
+* On a `lookupSlow()` hit (`b.pc == pc and b.host == host and b.op != op_gone`), `blockEpochHit(b.jx.vep)` skips `D.validate()` (word-by-word instruction re-read) and `markCode()` when neither `code_epoch` nor `valid_epoch` has moved since the block was decoded or last validated.
+* `flushAllKeep()` (used by `setPgd`) keeps `exec_seen` intact so a subsequent `flushRange` on a page whose block or AOT memo predates `setPgd` still sees the bit and bumps `code_epoch`; `flushAll()` clears `exec_seen` and bumps `code_epoch` once without double-bumping `chain_gen`.
+* `clearMarks()` calls `self.codeChanged()` (bumping both `code_epoch` and `chain_gen`) so `resetNursery()` forces AOT entries and blocks to re-validate and re-mark rather than bypassing via `chain_gen`; `resetCache()` relies on `clearMarks()` instead of bumping twice.
+
 ## 3. Every event that bumps it
 
 Own epoch, `Cpu.codeChanged()` = `code_epoch +%= 1; chainStale()` (kwemu.zig; each site below used to call plain `chainStale()`):
 
 | site | why |
 |---|---|
-| `flushAll` (kw_flush_tlb_all, `kw_cpu_init`, `kw_set_isa`) | everything may have changed |
-| `flushRange` when a page in the range has an `exec_seen` bit | a code mapping on this CPU was dropped; data flushes do not bump (0021's filter) |
+| `flushAll` (kw_flush_tlb_all, `kw_cpu_init`, `kw_set_isa`) | everything may have changed (bumps `code_epoch` + clears `exec_seen`, then `flushAllKeep` bumps `chain_gen` once) |
+| `flushRange` when a page in the range has an `exec_seen` bit | a code mapping on this CPU was dropped; data flushes do not bump (0021's filter; `exec_seen` survives `setPgd`) |
 | `retireAll` (the cross-CPU IVAU catch-up) | another CPU invalidated code |
 | `icInvalidate` (this CPU's IC IVAU) | code written without a store this CPU saw |
 | `codeStore` (own store into a marked chunk) | the code changed; the chunk's mark is cleared |
-| `clearMarks` (nursery reset, `resetCache`), `resetTenured`, `resetCache` | marks dropped: nothing watches the chunks any more, and the short way does not re-mark. **Most important invariant: no mark disappears without a bump** (checked: `markChunks` only takes a slot with mask 0 or turns it wild) |
-| NOT `setPgd` | now `flushAllKeep()` |
+| `clearMarks` (nursery reset, `resetCache`), `resetTenured` | marks dropped: nothing watches the chunks any more, and the short way does not re-mark (`clearMarks` calls `codeChanged()` so both `code_epoch` and `chain_gen` move). **Most important invariant: no mark disappears without a bump** (checked: `markChunks` only takes a slot with mask 0 or turns it wild) |
+| NOT `setPgd` | now `flushAllKeep()` (keeps `exec_seen` and both epochs; moves `chain_gen` and flushes TLB) |
 | NOT jitcore's `chainStale()` (slot free/drop/clock) | JIT management, not code content |
 
 Global epoch `tier.valid_epoch` (`bumpValidEpoch()`, atomic RMW):
@@ -86,30 +95,23 @@ every CPU's memos fail). Cost: every JIT code emission makes every CPU redo long
 one; but a CPU that JITs constantly can keep the others on the long way (watch `n_fast / n_validate`).
 W^X flips (`pmap_protect` / `mprotect`): X dropped -> `kw_code_changed`; pages only ever X-mapped from a file (the common case) never bump.
 
-## 6. Test plan
+## 6. Verification & Measurements
 
-Run **after** the machine is free; one thing at a time. Nothing below has been run.
+Completed checks (`patches/kwemu/0001..0028` + `port/osfmk-wasm/wasm_pmap.c` + `port/osfmk-wasm/wasm_user.c`):
 
-Build checks (kwemu unit tests, from `work/unkernel` after `git checkout -f . && git clean -qfd src include test` and applying `patches/kwemu/*.patch`):
-
-1. `zig build test -Doptimize=ReleaseFast` (the default includes the epoch; the tier flush tests "kernel rewrite + flush", "address spaces", "the generation of the
-   chain table wraps", the flush fuzz and the soup fuzz exercise every bump site through the decoded tier and, with AOT, through `validate`; `aot_totals.validates`
-   in tier_tests.zig counts them).
-2. `zig build test -Doptimize=ReleaseFast -Dkwemu-epoch=false`: same results (the old behaviour must stay green).
-3. `node test/a64-test.mjs zig-out` (JIT host, `aotRecycle: true`), `node test/kwemu-unit-wasm.mjs`, `node --test tests/aot/*.test.mjs`.
-4. SMP: `test/smp` cases (IVAU on another CPU, migrate) with `-Dkwemu-atomics -Dkwemu-mib=16`.
-5. **patches/kwemu/0027-validation-epoch-tests.patch** writes (a)-(d) below plus a page-hash case (written, not run; (e) is not written): (a) AOT function validated, then `clearMarks` via nursery reset, then a store into its code: next entry must run the new words
-   (mark-loss invariant); (b) validated function, address-space switch to a root mapping the same VA to a different frame with different words: must refuse (sig); (c) same
-   frame, kernel rewrites the words and calls `kw_code_changed` without any flush: must refuse; (d) two CPUs, B validated, A stores + IVAU: B refuses at its next entry;
-   (e) `kw_host_reset` / `reuse` with memos: no short way on the first validation.
-
-Kernel build: both the kernel and kwemu (the kernel now imports `kwemu.kw_code_changed`; an old kwemu.wasm fails at instantiation, loudly).
-Check the counter: `kw_aot_counters` index 18 (`n_fast`, past the 13-entry array type: read it by address) vs index 11 (`n_validate`): expect ~90 % short (the prototype's 91 %).
-
-Boot tests: `tools/xnu-node/run.mjs` single user boot to the shell; `XNU_CPUS=4` boot (SMP, with `XNU_SMP_FUZZ=<seed>` for two seeds); then a multi-user boot to the
-Dock in Chrome with 4 CPUs and TextEdit launching.
-
-A/B timing in Chrome (4 CPUs, 3 alternating pairs, same discipline as work/rerun/run.sh: one run at a time, quiet.sh load < 1.5, fresh `cp -c` image, discarded warm-up):
-* arm A: `-Dkwemu-epoch=false`, arm B: default; **same kernel build**, only kwemu-cpu.wasm / kwemu.wasm differ (kernel hooks cost almost nothing when the epoch is off).
-* metrics: `dock` (Dock up) and `open1` / `window1` (TextEdit launch to window) from `work/rerun/ws-bench-jpg.mjs --cpus 4 --settle 60`, plus `n_fast`, `n_validate` at the end.
-* accept if the Dock and TextEdit times do not regress beyond noise and ns/insn drops in the replay (`work/rerun/run.sh 2`, `epoch` variant) as in step2.
+1. **kwemu unit & JIT tests** (Apple Silicon Mac & Linux, Zig 0.16.0, Node 24):
+   * `zig build test -Doptimize=ReleaseFast -Dfilter="epoch"`: 222/222 native unit tests + 14/14 `wasm64+jit` (`a64` + `a64-nosimd`) epoch tests pass, including AOT nursery-reset (`clearMarks` `chain_gen` invalidation) and `a64 tier block epoch` tests.
+   * `zig build test -Doptimize=ReleaseFast -Dkwemu-epoch=false -Dfilter="epoch"`: 222/222 native + 14/14 `wasm64+jit` pass.
+   * 4-CPU SMP `test/smp/smp.mjs --cpus 4`: 33/33 pass (dynamic + Liftoff).
+2. **Real macOS kernel & user-space tests** (Apple Silicon MacBook Air, macOS 27.2.1):
+   * `tests/guests/run.py`: 5/5 pass (`hello_static`, `trap_static`, `mem_static`, `hfs_empty_root`, `hfs_file_static`).
+   * `tests/macos/run.py`: `shell-basics`, `net-basics`, `memory-pressure` pass.
+   * `XNU_CPUS=4` boots with `XNU_SMP_FUZZ=1` (3.5 s) and `XNU_SMP_FUZZ=2` (3.3 s) pass cleanly.
+3. **Microbenchmark & End-to-End A/B timings** (alternating rounds after discarded warm-up):
+   * **Block Validation Epoch microbenchmark** (wasm64, 5,000 `kw_set_pgd` × 64 blocks): `-13.0%` / `-19.5%` / `-32.5%` on 16/32/64-insn blocks (`1.15×–1.48×`).
+   * **Real macOS Cold Boot to Bash (UP, n=5)**: `main` `2.043 s` → PR #2 `1.866 s` → PR #3 `1.828 s` (`-0.215 s` / `-10.5%` vs `main`).
+   * **Real macOS Memory Pressure / Swap / UPL I/O (UP, n=3)**: `main` `14.510 s` → PR #2 `14.055 s` → PR #3 `13.501 s` (`-1.009 s` / `-7.0%` vs `main`; `-0.554 s` on top of PR #2).
+   * **Real macOS Boot + 4-CPU SMP Heavy Fork/Exec/Disk Workload (n=3)**: `main` `10.235 s` → PR #2 `9.576 s` → PR #3 `9.155 s` (`-1.080 s` / `-10.6%` vs `main`; `-0.421 s` on top of PR #2).
+   * **Pure `-Dkwemu-epoch=false` vs `true` on same PR #3 kernel (non-AOT single-user 4-CPU SMP workload, n=4)**: `8.986 s` vs `9.092 s` (within ±0.4 s run noise without an AOT registry; the single-user CLI/memory-pressure speedup above comes primarily from `wasm_pmap.c` collapsed walks + `KW_EV_BUDGET` zero-lock continuation, while the epoch fast-path targets AOT-enabled multi-process/desktop runs as in `work/rerun/results.txt` step2).
+4. **Remaining Chrome desktop A/B (when a full desktop image + AOT registry is available)**:
+   * Run `work/rerun/ws-bench-jpg.mjs --cpus 4 --settle 60` comparing `-Dkwemu-epoch=false` vs default and inspect `kw_aot_counters` `n_fast` vs `n_validate`.

@@ -30,6 +30,9 @@ export function funcSigs(buf) {
       }
     } else if (id === 3) {
       const n = leb(); for (let i = 0; i < n; i++) funcs.push(types[leb()]);
+      break;
+    } else if (id > 3) {
+      break;
     }
     p = start + size;
   }
@@ -40,3 +43,8 @@ export const SIG_CODES = { ':': 1, 'i64:': 2, 'i64,i32:': 3, ':i32': 4, 'i64:i32
   'i64,i64,i64,i32:': 9, 'i64,i64,i64,i32:i32': 10, 'i64,i64:i32': 11, 'i64,i64,i64:': 12,
   // binaryen --fpcast-emu thunk (boot-iter.sh): any call works, the thunk adapts it
   [Array(16).fill('i64').join(',') + ':i64']: 99 };
+export function funcSigCodes(buf) {
+  const sigs = funcSigs(buf), out = new Uint8Array(sigs.length);
+  for (let i = 0; i < sigs.length; i++) out[i] = SIG_CODES[sigs[i]] ?? 0;
+  return out;
+}

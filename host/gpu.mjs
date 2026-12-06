@@ -57,6 +57,7 @@ const CULL = ['none', 'front', 'back'];
 const align = (n, a) => Math.ceil(n / a) * a;
 
 // a 64-bit FNV-1a of bytes (two 32-bit lanes), hex: cache keys (sync, unlike crypto.subtle)
+const enc = new TextEncoder(), dec = new TextDecoder();
 export function hash64(u8) {
   let a = 0x811c9dc5, b = 0xcbf29ce4;
   for (let i = 0; i < u8.length; i++) {
@@ -150,7 +151,7 @@ export async function createGpu({ gpu, memory, airwgsl = null, log = () => {}, e
   const awCall = (fn, ...bufs) => {
     const ptrs = bufs.map((u8) => { const p = aw.m2w_alloc(u8.length); new Uint8Array(aw.memory.buffer, Number(p), u8.length).set(u8); return [p, u8.length]; });
     aw[fn](...ptrs.flat());
-    const out = JSON.parse(new TextDecoder().decode(new Uint8Array(aw.memory.buffer, aw.m2w_result_ptr(), aw.m2w_result_len())));
+    const out = JSON.parse(dec.decode(new Uint8Array(aw.memory.buffer, aw.m2w_result_ptr(), aw.m2w_result_len())));
     for (const [p, n] of ptrs) aw.m2w_free(p, n);
     return out;
   };
@@ -392,7 +393,7 @@ export async function createGpu({ gpu, memory, airwgsl = null, log = () => {}, e
   function fail(st, arena, msg) {
     tell(st, 'problems', msg);
     if (!owned(st, arena, 512) || dv().getUint32(arena, true) !== MAGIC) return;
-    const v = dv(), b = new TextEncoder().encode(msg.slice(0, 440)).subarray(0, 440), text = new Uint8Array(b.length + 1); text.set(b);
+    const v = dv(), b = enc.encode(msg.slice(0, 440)).subarray(0, 440), text = new Uint8Array(b.length + 1); text.set(b);
     v.setBigUint64(arena + 24, v.getBigUint64(arena + 24, true) + 1n, true);
     write(st, arena + 64, text, 'the last error');
   }
@@ -1059,7 +1060,7 @@ export async function createGpu({ gpu, memory, airwgsl = null, log = () => {}, e
           break;
         }
         case OP.NOTE: {   // the process an arena belongs to, or a message of its for the log
-          const kind = gi(), text = new TextDecoder().decode(gs());
+          const kind = gi(), text = dec.decode(gs());
           if (kind === 0) {
             if (st.hello) {   // a new process in a dead one's arena: none of its objects
               ended.push({ who: st.who, n: st.n, problems: st.problems, notes: st.notes, drops: st.drops });
@@ -1091,32 +1092,39 @@ export async function createGpu({ gpu, memory, airwgsl = null, log = () => {}, e
           let L = libraries.get(lk);
           if (!L) { L = { r: awCall('m2w_metallib', data), bytes: data }; libraries.set(lk, L); } else stats.librariesShared++;
           const r = L.r;
-          const answer = new Uint8Array(cap), out = new DataView(answer.buffer); let used = 8;
           if (!r.ok) {
+            const answer = new Uint8Array(cap), out = new DataView(answer.buffer);
             tell(st, 'problems', `metallib (${n} bytes) refused: ${String(r.error).slice(0, 300)}`);
             dropped(st, 'shader', `metallib (${n} bytes): ${r.error}`);
             keep(id, { kind: 'library', what: `library ${n} bytes`, refused: { kind: 'shader', reason: String(r.error).slice(0, 200) } });
             out.setUint32(0, 1, true);
-            const e = new TextEncoder().encode(String(r.error).slice(0, 1024)).subarray(0, cap - 16); answer.set(e, 8); used = 9 + e.length;
+            const e = enc.encode(String(r.error).slice(0, 1024)).subarray(0, cap - 16); answer.set(e, 8);
+            write(st, reply, answer.subarray(0, 9 + e.length), 'a library\'s reply');
           } else {
-            const fns = new Map(r.functions.map((f) => [f.name, f]));
+            L.fns ??= new Map(r.functions.map((f) => [f.name, f]));
             if (env.XNU_GPU_LIBLOG) { const ty = {}; for (const f of r.functions) ty[f.type] = (ty[f.type] ?? 0) + 1; log(`[gpu] ${st.who}: library ${id} ${n} bytes, file_type ${data[10]}, ${r.functions.length} functions ${JSON.stringify(ty)}: ${r.functions.slice(0, 6).map((f) => f.name).join(' ')}`); }
-            keep(id, { kind: 'library', what: `library ${n} bytes`, bytes: L.bytes, fns });
-            out.setUint32(0, 0, true); out.setUint32(4, r.functions.length, true);
-            let at = 8;
-            for (const f of r.functions) {
-              const nm = new TextEncoder().encode(f.name);
-              if (at + 8 + align(nm.length, 4) > cap) break;
-              out.setUint32(at, f.type, true); out.setUint32(at + 4, nm.length, true); answer.set(nm, at + 8);
-              at += 8 + align(nm.length, 4);
+            keep(id, { kind: 'library', what: `library ${n} bytes`, bytes: L.bytes, fns: L.fns });
+            // Cache the serialized function-list reply for shared libraries (e.g. QuartzCore's 160 MB metallib).
+            let cached = L.reply;
+            if (!cached || (!L.replyComplete && cached.cap < cap) || cached.bytes.length > cap) {
+              const answer = new Uint8Array(cap), out = new DataView(answer.buffer);
+              out.setUint32(0, 0, true); out.setUint32(4, r.functions.length, true);
+              let at = 8, complete = true;
+              for (const f of r.functions) {
+                const nm = enc.encode(f.name);
+                if (at + 8 + align(nm.length, 4) > cap) { complete = false; break; }
+                out.setUint32(at, f.type, true); out.setUint32(at + 4, nm.length, true); answer.set(nm, at + 8);
+                at += 8 + align(nm.length, 4);
+              }
+              cached = { bytes: answer.slice(0, at), cap };
+              if (complete || !L.reply || cap > L.reply.cap) { L.reply = cached; L.replyComplete = complete; }
             }
-            used = at;
+            write(st, reply, cached.bytes, 'a library\'s reply');
           }
-          write(st, reply, answer.subarray(0, used), 'a library\'s reply');
           break;
         }
         case OP.FUNCTION_NEW: {
-          const id = gi(), lib = obj(gi(), 'library'), name = new TextDecoder().decode(gs());
+          const id = gi(), lib = obj(gi(), 'library'), name = dec.decode(gs());
           const f = lib.fns.get(name);
           if (!f) { keep(id, { kind: 'function', what: name, refused: { kind: 'shader', reason: 'not in its library' } }); throw new Drop('shader', `no function ${name} in ${lib.what}`); }
           // function constants (MTLFunctionConstantValues) for AirWgsl's entry point
@@ -1124,11 +1132,11 @@ export async function createGpu({ gpu, memory, airwgsl = null, log = () => {}, e
           if (q < p + clen) {
             const nc = gi();
             for (let i = 0; i < nc; i++) {
-              const index = gi(), data_type = gi(), cname = new TextDecoder().decode(gs()), value = [...gs()];
+              const index = gi(), data_type = gi(), cname = dec.decode(gs()), value = [...gs()];
               constants.push({ index, data_type, value, ...(cname ? { name: cname } : {}) });
             }
           }
-          const link = (q < p + clen && new TextDecoder().decode(gs())) || name;   // what a pipeline it is linked into calls it
+          const link = (q < p + clen && dec.decode(gs())) || name;   // what a pipeline it is linked into calls it
           if (env.XNU_GPU_LIBLOG) log(`[gpu] ${st.who}: function ${name} type ${f.type} of ${lib.what}`);
           keep(id, { kind: 'function', what: name, lib, name, link, f, constants });
           break;
@@ -1443,7 +1451,7 @@ export async function createGpu({ gpu, memory, airwgsl = null, log = () => {}, e
     return { blob, mods };
   }
   // ---- argument buffers: where a pipeline's stages find handles in them (AirWgsl's passes::arguments), kept like translations
-  const kIndirect = new TextEncoder().encode('air.indirect_buffer');
+  const kIndirect = enc.encode('air.indirect_buffer');
   const declaresArguments = (fn) => {   // a string in the module's metadata
     if (fn.indirect === undefined) {
       const b = fn.lib.bytes.subarray(fn.f.off, fn.f.off + fn.f.len); let at = -1; fn.indirect = false;
@@ -1453,7 +1461,7 @@ export async function createGpu({ gpu, memory, airwgsl = null, log = () => {}, e
   };
   function argumentsIn(kind, fns, linked = []) {
     if (!aw?.m2w_arguments || !fns.some(declaresArguments)) return [];
-    const { blob, mods } = moduleBlob(fns, linked), req = new TextEncoder().encode(JSON.stringify({ arguments: true, kind, modules: mods }));
+    const { blob, mods } = moduleBlob(fns, linked), req = enc.encode(JSON.stringify({ arguments: true, kind, modules: mods }));
     const key = translationKey(awHash, req, blob);
     let r = cache ? cacheGet(key) : null;
     if (!r) { r = awCall('m2w_arguments', req, blob); cache?.set(key, JSON.stringify(r)); }
@@ -1481,7 +1489,7 @@ export async function createGpu({ gpu, memory, airwgsl = null, log = () => {}, e
     stats.compiles++;
     Object.assign(req, facts);
     if (math) { req.math = math; req.fast_math = true; }
-    const reqBytes = new TextEncoder().encode(JSON.stringify(req));
+    const reqBytes = enc.encode(JSON.stringify(req));
     // the translation cache: AirWgsl's answer by (translator build, request incl. constants and bindings, AIR bytes)
     const key = translationKey(awHash, reqBytes, blob);
     // in this process: the WebGPU objects of a translation already made (frameworks create equal pipelines again)

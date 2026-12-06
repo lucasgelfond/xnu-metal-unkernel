@@ -52,6 +52,8 @@ extern bool xnu_wasm_user_exec_ok(pmap_t pmap, vm_map_offset_t va);
 #endif
 __attribute__((import_module("xnu_host"), import_name("intr_pending")))
 extern int xnu_host_intr_pending(void);
+__attribute__((import_module("xnu_host"), import_name("user_budget_check")))
+extern uint64_t xnu_host_user_budget_check(void);
 
 /* ---- kwemu's C ABI (unkernel include/kw_emu.h, ABI 4) ---- */
 
@@ -97,6 +99,7 @@ KW(kw_flush_tlb_range) extern void kw_flush_tlb_range(struct kw_cpu *cpu, uint64
 KW(kw_flush_tlb_range_pgd) extern void kw_flush_tlb_range_pgd(struct kw_cpu *cpu, uint64_t pgd, uint64_t start, uint64_t end);
 #endif
 KW(kw_clear_reservation) extern void kw_clear_reservation(struct kw_cpu *cpu);
+KW(kw_code_changed) extern void kw_code_changed(void);
 KW(kw_abi_version) extern uint32_t kw_abi_version(void);
 KW(kw_set_pac_keys) extern void kw_set_pac_keys(struct kw_cpu *cpu, const uint64_t keys[10]);
 KW(kw_set_tpidrro) extern void kw_set_tpidrro(struct kw_cpu *cpu, uint64_t v);
@@ -136,18 +139,37 @@ static struct wasm_kw {
 	struct kw_cpu *cpu;
 	uint64_t pgd;
 	bool ready;
+	bool code_dirty;
 	struct kw_regs regs;
 } wasm_kw[XNU_SMP_MAX_CPUS];
-#define wasm_kw_cpu   (wasm_kw[xnu_smp_self()].cpu)
-#define wasm_kw_regs  (wasm_kw[xnu_smp_self()].regs)
-#define wasm_kw_ready (wasm_kw[xnu_smp_self()].ready)
-#define wasm_kw_pgd   (wasm_kw[xnu_smp_self()].pgd)
+#define wasm_kw_cpu        (wasm_kw[xnu_smp_self()].cpu)
+#define wasm_kw_regs       (wasm_kw[xnu_smp_self()].regs)
+#define wasm_kw_ready      (wasm_kw[xnu_smp_self()].ready)
+#define wasm_kw_pgd        (wasm_kw[xnu_smp_self()].pgd)
+#define wasm_kw_code_dirty (wasm_kw[xnu_smp_self()].code_dirty)
 #else
 static struct kw_cpu *const wasm_kw_cpu = (struct kw_cpu *)(void *)wasm_kw_cpu_store;
 static struct kw_regs wasm_kw_regs;
 static bool wasm_kw_ready;
+static bool wasm_kw_code_dirty;
 static uint64_t wasm_kw_pgd;
 #endif
+
+/* Validation epoch hooks called by wasm_pmap.c when executable mappings or kernel stores to executable pages happen. */
+extern void xnu_wasm_user_code_changed(void);
+extern void xnu_wasm_user_code_write_hint(void);
+void
+xnu_wasm_user_code_changed(void)
+{
+	kw_code_changed();
+}
+
+void
+xnu_wasm_user_code_write_hint(void)
+{
+	kw_code_changed();
+	wasm_kw_code_dirty = true;
+}
 
 /* boot-arg wasm_user_trace=1: log every user-mode event (2: every return to user, 3: events with lr/fp/sp) */
 static int wasm_user_trace;
@@ -519,6 +541,10 @@ xnu_wasm_user_loop(void)
 #if XNU_WASM_SMP
 		kw_setup();     /* this CPU's: interrupts are masked, so the thread stays on it */
 #endif
+		if (__improbable(wasm_kw_code_dirty)) {
+			wasm_kw_code_dirty = false;
+			kw_code_changed();
+		}
 		xnu_wasm_user_set_root((uint64_t)th->map->pmap->ttep);
 		kw_set_tpidrro(wasm_kw_cpu, th->machine.cthread_self);
 		/* MRS CNTVCT_EL0 in user mode (mach_absolute_time): the host's counter
@@ -546,7 +572,8 @@ xnu_wasm_user_loop(void)
 
 #if XNU_WASM_SMP
 		/* user code runs without the kernel lock; a shootdown, a kick or a host call for CPU 0 that interrupts it
-		 * is answered without the lock too, and it goes on */
+		 * is answered without the lock too, and a budget exit with no timer/IRQ pending refreshes the counter and
+		 * continues lock-free without copying register state or taking xnu_smp_lock */
 		if (xnu_smp_user_enter() != 0) {
 			recount_leave_user();
 			user_interrupts(th);
@@ -556,13 +583,42 @@ xnu_wasm_user_loop(void)
 		uint32_t kind;
 		for (;;) {
 			kind = kw_run(wasm_kw_cpu, &wasm_kw_regs);
-			if (xnu_smp_user_exit() != 0 || kind != KW_EV_INTERRUPT || xnu_smp_user_reenter() != 0) {
+			if (xnu_smp_user_exit() != 0) {
 				break;
 			}
+			if (kind == KW_EV_INTERRUPT) {
+				if (xnu_smp_user_reenter() != 0) {
+					break;
+				}
+				continue;
+			}
+			if (kind == KW_EV_BUDGET && __probable(!xnu_wasm_prof && xnu_smp_area.snap_req == 0 && xnu_smp_area.fuzz == 0)) {
+				uint64_t t = xnu_host_user_budget_check();
+				if (t != ~0ULL) {
+					kw_set_counter(wasm_kw_cpu, t);
+					wasm_kw_cpu->budget = USER_BUDGET;
+					if (xnu_smp_user_reenter() == 0) {
+						continue;
+					}
+				}
+			}
+			break;
 		}
 		xnu_smp_lock();
 #else
-		uint32_t kind = kw_run(wasm_kw_cpu, &wasm_kw_regs);
+		uint32_t kind;
+		for (;;) {
+			kind = kw_run(wasm_kw_cpu, &wasm_kw_regs);
+			if (kind == KW_EV_BUDGET && __probable(!xnu_wasm_prof)) {
+				uint64_t t = xnu_host_user_budget_check();
+				if (t != ~0ULL) {
+					kw_set_counter(wasm_kw_cpu, t);
+					wasm_kw_cpu->budget = USER_BUDGET;
+					continue;
+				}
+			}
+			break;
+		}
 #endif
 		recount_leave_user();
 
