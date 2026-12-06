@@ -282,14 +282,17 @@ export async function createKernel({ kernel, kwemu = null, ramdisk = null, disk 
   };
   if (smp) smp.hook(host, { sysregs, realtime, GuestHalt });
   let kw = null, aot = null;
-  const KW_FNS = ['kw_cpu_init', 'kw_run', 'kw_set_pgd', 'kw_flush_tlb_all', 'kw_flush_tlb_range', 'kw_flush_tlb_range_pgd',
-    'kw_clear_reservation', 'kw_abi_version', 'kw_set_pac_keys', 'kw_set_tpidrro', 'kw_set_counter', 'kw_set_isa', 'kw_isa_supported'];
+  const KW_FNS = ['kw_cpu_init', 'kw_run', 'kw_set_pgd', 'kw_set_pgd_gen', 'kw_bank_gen', 'kw_set_shared_region', 'kw_flush_tlb_all', 'kw_flush_tlb_range', 'kw_flush_tlb_range_gen', 'kw_flush_tlb_range_pgd',
+    'kw_clear_reservation', 'kw_abi_version', 'kw_set_pac_keys', 'kw_set_tpidrro', 'kw_set_counter', 'kw_set_isa', 'kw_isa_supported', 'kw_code_changed', 'kw_shared_code_changed'];
   const kwImports = Object.fromEntries(KW_FNS.map((n) => [n, (...a) => {
     if (!kw) throw new Error(`kwemu not loaded (${n})`);
     return kw.exports[n](...a);
   }]));
-  // after each kw_run: background compile's turn (host/aot.mjs: snapshots out, finished modules in)
-  { const run0 = kwImports.kw_run; kwImports.kw_run = (...a) => { const r = run0(...a); if (aot) aot.afterRun(); return r; }; }
+  // after each kw_run: background compile's turn (host/aot.mjs: snapshots out, finished modules in); ensureCpu handles snapshot resume
+  { const run0 = kwImports.kw_run; kwImports.kw_run = (...a) => { if (aot) aot.ensureCpu(a[0]); const r = run0(...a); if (aot) aot.afterRun(); return r; }; }
+  // XNU_KW_STATS: every 2 s, between two kw_run calls (a safe point), this CPU's kwemu counters go out on BroadcastChannel 'kwstats'
+  let kwRunMs = 0, kwRunN = 0;
+  if (env.XNU_KW_STATS) { const run0 = kwImports.kw_run; let next = 0; kwImports.kw_run = (...a) => { const t0 = performance.now(); const r = run0(...a); const t = performance.now(); kwRunMs += t - t0; kwRunN++; if (t >= next) { next = t + 2000; try { kwDumpNow(t); } catch (e) { next = Infinity; log(`[kwstats] cpu ${smp?.cpu ?? 0}: ${e.stack || e}`); } } return r; }; }
   // XNU_SMP_M=1 (measurement M, docs/smp-plan-2.md; nothing is wrapped without it): a [m] line every XNU_STATS_MS and at the end,
   // totals since the start: user/other: ms in kw_run and between two kw_run (kernel, host, idle); evs: kw_run calls; flush: user TLB flush
   // calls; run[n]: samples (at a kw_run, at most one per 10 ms) with n runnable threads (the kernel's sched_run_buckets, the running one
@@ -297,7 +300,7 @@ export async function createKernel({ kernel, kwemu = null, ramdisk = null, disk 
   // kernel unmap, page moves, protect, page protect, clear refmod, then page moves with user mappings and those mappings
   const mm = env.XNU_SMP_M ? { user: 0, other: 0, evs: 0, flush: 0, odd: 0, run: new Array(64).fill(0), out: 0, next: 0, u: null } : null;
   if (mm) {
-    const run0 = kwImports.kw_run, flush0 = kwImports.kw_flush_tlb_range;
+    const run0 = kwImports.kw_run, flush0 = kwImports.kw_flush_tlb_range, flushGen0 = kwImports.kw_flush_tlb_range_gen;
     kwImports.kw_run = (...a) => {
       const t0 = performance.now();
       if (mm.out) mm.other += t0 - mm.out;
@@ -313,6 +316,7 @@ export async function createKernel({ kernel, kwemu = null, ramdisk = null, disk 
       return k;
     };
     kwImports.kw_flush_tlb_range = (...a) => { mm.flush++; return flush0(...a); };
+    kwImports.kw_flush_tlb_range_gen = (...a) => { mm.flush++; return flushGen0(...a); };
     mm.line = () => {
       const c = [...new BigUint64Array(mem.buffer, Number(ex.xnu_wasm_emu_area.value) + (1 << 20) - 16384, 12)].map(Number);
       log('[m] ' + JSON.stringify({ t: Math.round(performance.now()), user: Math.round(mm.user), other: Math.round(mm.other), evs: mm.evs, flush: mm.flush, switches: stats.switches,
@@ -413,7 +417,7 @@ export async function createKernel({ kernel, kwemu = null, ramdisk = null, disk 
     const kwMod = kwemu instanceof WebAssembly.Module ? kwemu : await WebAssembly.compile(kwemu);
     if (WebAssembly.Module.imports(kwMod).some((i) => i.name === 'kw_host_aot_want')) {
       const { createAot } = await import('./aot.mjs');
-      aot = createAot({ env, log, kwemuBytes: kwMod, caps: () => jitImports.kw_host_jit_caps(), worker: aotWorker, smp });
+      aot = createAot({ env, log, kwemuMod: kwMod, kwemuBytes: kwemu instanceof WebAssembly.Module ? null : kwemu, caps: () => jitImports.kw_host_jit_caps(), worker: aotWorker, smp });
       Object.assign(jitImports, aot.imports);
     }
     kw = await WebAssembly.instantiate(kwMod, { env: { memory: mem }, unkernel: jitImports }); // a Module gives the Instance
@@ -751,6 +755,16 @@ export async function createKernel({ kernel, kwemu = null, ramdisk = null, disk 
       for (let i = 0; i < n; i++) if (v(i)) words.push(`${i}:${v(i)}`);
       log(`[kwwords] ${words.join(' ')}`);
     }
+  }
+  let kwBc = null;
+  function kwDumpNow(t) {
+    const f = kw?.exports.kw_debug_stats, cpuOf = kw?.exports.kw_debug_cpu_of_jit_buf, area = ex.xnu_wasm_emu_area;
+    if (!f || !cpuOf || stats.jitBuf === undefined || !area) return;
+    const n = 11 + 192 + 2 + 192 + 40 + 64 + 3 * 256 + 24, at = Number(area.value) + (1 << 20) - n * 8, big = typeof stats.jitBuf === 'bigint';
+    f(cpuOf(stats.jitBuf), big ? BigInt(at) : at);
+    const w = new BigUint64Array(mem.buffer, at, n), words = {};
+    for (let i = 0; i < n; i++) if (w[i]) words[i] = Number(w[i]);
+    (kwBc ??= new BroadcastChannel('kwstats')).postMessage({ cpu: smp?.cpu ?? 0, t, n, words, jit: { n: stats.jitCompiles, ms: stats.jitMs, bytes: stats.jitBytes, runMs: kwRunMs, runN: kwRunN } });
   }
   let reported = false;
   function report() {   // XNU_KW_STATS: once (run.mjs also calls it when --input ends the process)

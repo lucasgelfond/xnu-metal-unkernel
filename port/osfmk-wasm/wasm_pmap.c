@@ -69,11 +69,45 @@ extern struct ledger_template task_ledger_template;   /* xnu-12377.121: a static
 extern ledger_template_t task_ledger_template;
 #endif
 
-/* the CPU emulator's TLB and address space (wasm_user.c: kw_flush_tlb_range / kw_set_pgd) */
-extern void xnu_wasm_user_tlb_flush(uint64_t root, uint64_t start, uint64_t end);
-extern void xnu_wasm_user_set_root(uint64_t root);
-#define xnu_host_user_tlb_flush xnu_wasm_user_tlb_flush
-#define xnu_host_user_set_root  xnu_wasm_user_set_root
+/* the CPU emulator's TLB and address space (wasm_user.c: kw_flush_tlb_range_gen / kw_set_pgd_gen / kw_bank_gen) */
+#define WASM_PMAP_FL_LOG 8
+struct wasm_pmap_fl {
+	uint64_t s[WASM_PMAP_FL_LOG];
+	uint64_t e[WASM_PMAP_FL_LOG];
+};
+extern void xnu_wasm_user_tlb_flush_gen(uint64_t root, uint64_t start, uint64_t end, uint64_t new_gen);
+extern void xnu_wasm_user_set_root_gen(uint64_t root, uint64_t gen, const struct wasm_pmap_fl *fl,
+    uint64_t sh_start, uint64_t sh_end, uint64_t sh_root);
+/*
+ * The validation epoch's kernel half (docs/validation-epoch.md; wasm_user.c; kwemu's kw_code_changed). kwemu trusts
+ * a translated function again, without comparing its words, while nothing that can change code has happened; its own
+ * flushes reach only the CPUs whose loaded address space is the pmap's, so the pmap says so itself, AFTER it wrote
+ * the page table, whenever an executable user mapping goes away or changes: removed, made non-executable, replaced
+ * by another page, moved, nested or unnested; and when the kernel writes into a page mapped executable
+ * (xnu_wasm_user_ptr). Data mappings do not call it: that is what keeps it rare.
+ */
+extern void xnu_wasm_code_changed(void);
+extern void xnu_wasm_shared_code_changed(void);
+extern void xnu_wasm_user_code_written(void);
+static inline void
+pmap_code_changed(pmap_t pmap)
+{
+	if (pmap->type == PMAP_TYPE_NESTED) {
+		xnu_wasm_shared_code_changed();
+	} else {
+		xnu_wasm_code_changed();
+	}
+}
+
+/* Unique per-pmap 32-bit ID in upper 32 bits of pmap->reserved2, monotonic flush sequence in lower 32 bits.
+ * Two distinct pmaps (even reusing the same physical root page) never share the upper 32 bits. */
+static uint32_t wasm_pmap_id_alloc = 0;
+static inline uint64_t
+pmap_new_id_gen(void)
+{
+	uint64_t id = __atomic_add_fetch(&wasm_pmap_id_alloc, 1, __ATOMIC_RELAXED);
+	return (id << 32) | 1ULL;
+}
 
 /* ---- globals the machine-independent VM and arm code expect ------------- */
 
@@ -121,6 +155,7 @@ static ppnum_t wasm_pg_first, wasm_pg_count;
 
 static ZONE_DEFINE_TYPE(wasm_pv_zone, "pmap pv", struct wasm_pv, ZC_NOENCRYPT);
 static ZONE_DEFINE_TYPE(wasm_pmap_zone, "pmap", struct pmap, ZC_ZFREE_CLEARMEM);
+static ZONE_DEFINE_TYPE(wasm_fl_zone, "pmap fl", struct wasm_pmap_fl, ZC_ZFREE_CLEARMEM);
 
 static SIMPLE_LOCK_DECLARE(wasm_pmap_lock, 0);
 #define PMAP_LOCK()   simple_lock(&wasm_pmap_lock, LCK_GRP_NULL)
@@ -501,11 +536,27 @@ static void
 user_flush(pmap_t pmap, vm_map_offset_t s, vm_map_offset_t e)
 {
 	if (pmap->type == PMAP_TYPE_NESTED) {
-		/* its tables are part of whichever task runs: flush the CPU's TLB */
+		/* its tables are part of whichever task runs: flush all banks on all CPUs */
 		xnu_wasm_user_tlb_flush_current(s, e);
 		return;
 	}
-	xnu_host_user_tlb_flush((uint64_t)pmap->ttep, s, e);
+	uint64_t cur = pmap->reserved2;
+	uint32_t seq = (uint32_t)cur;
+	struct wasm_pmap_fl *fl = (struct wasm_pmap_fl *)pmap->reserved0;
+	uint64_t gen;
+	if (fl != NULL && e > s && (e - s) <= (256ULL * 1024) && seq < 0xfffffff0u) {
+		seq += 1;
+		fl->s[seq & (WASM_PMAP_FL_LOG - 1)] = s;
+		fl->e[seq & (WASM_PMAP_FL_LOG - 1)] = e;
+		gen = (cur & 0xffffffff00000000ULL) | (uint64_t)seq;
+	} else if (seq < 0xffffff00u) {
+		/* Large range or no log: jump past WASM_PMAP_FL_LOG so inactive banks clear cleanly on switch-back. */
+		gen = (cur & 0xffffffff00000000ULL) | (uint64_t)(seq + WASM_PMAP_FL_LOG + 1);
+	} else {
+		gen = pmap_new_id_gen();
+	}
+	pmap->reserved2 = gen;
+	xnu_wasm_user_tlb_flush_gen((uint64_t)pmap->ttep, s, e, gen);
 }
 
 static uint64_t
@@ -546,11 +597,16 @@ pv_break(ppnum_t pn)
 {
 	struct wasm_pgmeta *m = pgmeta(pn);
 	for (struct wasm_pv *pv = m->pv; pv; pv = pv->next) {
+		bool was_x = false;
 		for (unsigned i = 0; i < SV_SUBPAGES; i++) {
 			uint64_t *pte = sv_walk(pv->pmap, pv->va + (i << 12), false);
 			if (pte && (*pte & SV_V)) {
+				was_x |= (*pte & SV_X) != 0;
 				*pte = (*pte & ~SV_V) | SV_MOVING;
 			}
+		}
+		if (was_x) {
+			pmap_code_changed(pv->pmap);   /* the page's bytes move once this returns */
 		}
 		user_flush(pv->pmap, pv->va, pv->va + PAGE_SIZE);
 	}
@@ -576,6 +632,9 @@ pv_retarget(ppnum_t pn)
 			if (pte && (*pte & SV_V)) {
 				uint64_t to = sv_make(home + (i << 12), *pte & 0x3ff);
 				was |= *pte != to;
+				if (*pte != to && (*pte & SV_X)) {
+					pmap_code_changed(pv->pmap);   /* (SMP: pv_break() did) */
+				}
 				*pte = to;
 			}
 #endif
@@ -639,11 +698,20 @@ user_remove_page(pmap_t pmap, vm_map_offset_t va)
 		return false;
 	}
 	ppnum_t pn = home_to_pn((vm_offset_t)((*pte >> SV_PPN_SHIFT) << 12));
+	bool was_x = (*pte & SV_X) != 0;
 	for (unsigned i = 0; i < SV_SUBPAGES; i++) {
 		uint64_t *p = sv_walk(pmap, va + (i << 12), false);
 		if (p) {
 			*p = 0;
 		}
+	}
+	if (was_x) {
+		if (pmap->type == PMAP_TYPE_USER && pmap->nested_pmap != PMAP_NULL &&
+		    va >= pmap->nested_region_addr && va < pmap->reserved3) {
+			pmap->reserved3 = va;
+			xnu_wasm_shared_code_changed();
+		}
+		pmap_code_changed(pmap);   /* before pv_remove(): the page may be freed and mapped again as soon as the lock is let go */
 	}
 	pv_remove(pn, pmap, va);
 	return true;
@@ -777,6 +845,8 @@ pmap_create_options(ledger_t ledger, __unused vm_map_size_t size, unsigned int f
 	}
 	os_atomic_init(&p->ref_count, 1);
 	p->type = (flags & PMAP_CREATE_NESTED) ? PMAP_TYPE_NESTED : PMAP_TYPE_USER;
+	p->reserved0 = (p->type == PMAP_TYPE_USER) ? zalloc_flags(wasm_fl_zone, Z_WAITOK | Z_ZERO | Z_NOFAIL) : NULL;
+	p->reserved2 = pmap_new_id_gen();
 	return p;
 }
 
@@ -816,6 +886,11 @@ pmap_destroy(pmap_t pmap)
 	}
 	/* all of it, whatever pmap->max says: the commpage is past the end of a map made without PMAP_CREATE_64BIT */
 	pmap_remove(pmap, MACH_VM_MIN_ADDRESS, MACH_VM_MAX_ADDRESS);
+	pmap->reserved2 = pmap_new_id_gen();
+	if (pmap->reserved0 != NULL) {
+		zfree(wasm_fl_zone, pmap->reserved0);
+		pmap->reserved0 = NULL;
+	}
 	PMAP_LOCK();
 	pt_free_tree((uint64_t *)pmap->tte, 3);
 	PMAP_UNLOCK();
@@ -830,12 +905,25 @@ pmap_require(__unused pmap_t pmap)
 {
 }
 
+static inline void
+pmap_set_root_for(pmap_t pmap)
+{
+	uint64_t sh_start = 0, sh_end = 0, sh_root = 0;
+	if (pmap->nested_pmap != PMAP_NULL && pmap->reserved3 > (uint64_t)pmap->nested_region_addr) {
+		sh_start = (uint64_t)pmap->nested_region_addr;
+		sh_end = pmap->reserved3;
+		sh_root = (uint64_t)pmap->nested_pmap->ttep;
+	}
+	xnu_wasm_user_set_root_gen((uint64_t)pmap->ttep, pmap->reserved2, (const struct wasm_pmap_fl *)pmap->reserved0,
+	    sh_start, sh_end, sh_root);
+}
+
 /* machine_switch_context(): the CPU now runs a thread of another address space */
 void
 pmap_switch(pmap_t pmap, __unused thread_t thread)
 {
 	if (pmap != kernel_pmap) {
-		xnu_host_user_set_root((uint64_t)pmap->ttep);
+		pmap_set_root_for(pmap);
 	}
 }
 
@@ -846,7 +934,7 @@ pmap_switch_user(thread_t th, vm_map_t map)
 	pmap_t pmap = map->pmap;
 	th->map = map;
 	if (pmap != kernel_pmap) {
-		xnu_host_user_set_root((uint64_t)pmap->ttep);
+		pmap_set_root_for(pmap);
 	}
 }
 
@@ -886,12 +974,22 @@ pmap_enter_options_addr(pmap_t pmap, vm_map_offset_t v, pmap_paddr_t pa, vm_prot
 			}
 			pv_add(pn, pmap, v);
 		}
-		bool fl_changed = false;
+		bool fl_changed = false, x_lost = false;
 		for (unsigned i = 0; i < SV_SUBPAGES; i++) {
 			uint64_t *q = sv_walk(pmap, v + (i << 12), true);
 			fl_changed |= (*q & SV_V) && *q != sv_make(page_home(pn) + (i << 12), sv_prot_bits(prot));
+			x_lost |= (*q & SV_V) && (*q & SV_X) && !(prot & VM_PROT_EXECUTE);   /* (a replaced page: user_remove_page() above said so) */
 		}
 		user_write_ptes(pmap, v, page_home(pn), sv_prot_bits(prot));
+		if (pmap->type == PMAP_TYPE_USER && pmap->nested_pmap != PMAP_NULL &&
+		    v >= pmap->nested_region_addr && v < pmap->reserved3 &&
+		    ((prot & VM_PROT_EXECUTE) || x_lost)) {
+			pmap->reserved3 = v;
+			xnu_wasm_shared_code_changed();
+		}
+		if (x_lost) {
+			pmap_code_changed(pmap);
+		}
 		struct wasm_pgmeta *m = pgmeta(pn);
 		if (m) {
 			m->refmod |= VM_MEM_REFERENCED | ((prot & VM_PROT_WRITE) ? VM_MEM_MODIFIED : 0);
@@ -975,7 +1073,7 @@ pmap_protect_options(pmap_t pmap, vm_map_offset_t s, vm_map_offset_t e, vm_prot_
 	if (pmap == kernel_pmap) {
 		return;   /* no kernel protection without an MMU */
 	}
-	bool fl_changed = false;
+	bool fl_changed = false, x_dropped = false;
 	PMAP_LOCK();
 	for (vm_map_offset_t va = trunc_page(s); va < e; va += 4096) {
 		vm_map_offset_t n = sv_next_mapped(pmap, va);
@@ -993,11 +1091,22 @@ pmap_protect_options(pmap_t pmap, vm_map_offset_t s, vm_map_offset_t e, vm_prot_
 				keep |= SV_X;
 			}
 			fl_changed |= *pte != keep;
+			x_dropped |= (*pte & SV_X) && !(keep & SV_X);
 			*pte = keep;
 		}
 	}
+	if (x_dropped) {
+		if (pmap->type == PMAP_TYPE_USER && pmap->nested_pmap != PMAP_NULL &&
+		    s < pmap->reserved3 && e > pmap->nested_region_addr) {
+			pmap->reserved3 = (s > pmap->nested_region_addr) ? s : pmap->nested_region_addr;
+			xnu_wasm_shared_code_changed();
+		}
+		pmap_code_changed(pmap);
+	}
 	fl_count(FL_PROTECT, pmap, s, e, fl_changed);
-	user_flush(pmap, s, e);
+	if (fl_changed) {
+		user_flush(pmap, s, e);
+	}
 	PMAP_UNLOCK();
 }
 
@@ -1037,7 +1146,9 @@ pmap_page_protect_options(ppnum_t pn, vm_prot_t prot, __unused unsigned int opti
 				}
 			}
 			fl_count(FL_PAGE_PROTECT, pv->pmap, pv->va, pv->va + PAGE_SIZE, was);
-			user_flush(pv->pmap, pv->va, pv->va + PAGE_SIZE);
+			if (was) {
+				user_flush(pv->pmap, pv->va, pv->va + PAGE_SIZE);
+			}
 		}
 	}
 	PMAP_UNLOCK();
@@ -1090,6 +1201,12 @@ xnu_wasm_user_ptr(pmap_t pmap, vm_map_offset_t va, bool write)
 	uint64_t e = *pte;
 	if (!(e & SV_V) || !(e & SV_U) || !(e & (write ? SV_W : SV_R))) {
 		return NULL;
+	}
+	if (write && (e & SV_X)) {
+		if (pmap->type == PMAP_TYPE_NESTED || (pmap->nested_pmap != PMAP_NULL && va >= pmap->nested_region_addr && va < pmap->reserved3)) {
+			xnu_wasm_shared_code_changed();
+		}
+		xnu_wasm_user_code_written();   /* the caller stores after this: noted again where user mode is entered */
 	}
 	return (void *)(uintptr_t)(((e >> SV_PPN_SHIFT) << 12) | (va & 0xfff));
 }
@@ -1589,7 +1706,11 @@ pmap_nest(pmap_t grand, pmap_t subord, addr64_t vstart, uint64_t size)
 		grand->nested_pmap = subord;
 		grand->nested_region_addr = vstart;
 		grand->nested_region_size = size;
+		grand->reserved3 = end;
 	} else {
+		if (vstart == grand->reserved3) {
+			grand->reserved3 = end;
+		}
 		addr64_t s0 = MIN(grand->nested_region_addr, vstart);
 		addr64_t e0 = MAX(grand->nested_region_addr + grand->nested_region_size, end);
 		grand->nested_region_addr = s0;
@@ -1597,6 +1718,7 @@ pmap_nest(pmap_t grand, pmap_t subord, addr64_t vstart, uint64_t size)
 	}
 	PMAP_UNLOCK();
 	fl_count(FL_NEST, grand, vstart, end, true);
+	xnu_wasm_code_changed();
 	user_flush(grand, vstart, end);
 	return KERN_SUCCESS;
 }
@@ -1620,6 +1742,9 @@ pmap_unnest_options(pmap_t grand, addr64_t vaddr, uint64_t size, __unused unsign
 		}
 		if (cs == gib && ce == gib + SV_GIB) {
 			if (*ge == *se) {
+				if (cs < grand->reserved3) {
+					grand->reserved3 = cs;
+				}
 				*ge = 0;      /* the whole GiB was shared */
 				continue;
 			}
@@ -1649,6 +1774,15 @@ pmap_unnest_options(pmap_t grand, addr64_t vaddr, uint64_t size, __unused unsign
 		for (addr64_t va = cs & ~(SV_LEAF_SPAN - 1); va < ce; va += SV_LEAF_SPAN) {
 			unsigned i = SV_IDX(va, 1);
 			if (gl1[i] == sl1[i]) {
+				if (va < grand->reserved3 && (sl1[i] & SV_V)) {
+					uint64_t *leaf = sv_next(sl1[i]);
+					for (unsigned j = 0; j < 512; j++) {
+						if ((leaf[j] & (SV_V | SV_X)) == (SV_V | SV_X)) {
+							grand->reserved3 = va;
+							break;
+						}
+					}
+				}
 				gl1[i] = 0;
 			}
 		}
@@ -1659,6 +1793,7 @@ pmap_unnest_options(pmap_t grand, addr64_t vaddr, uint64_t size, __unused unsign
 	}
 	PMAP_UNLOCK();
 	fl_count(FL_UNNEST, grand, s, e, true);
+	xnu_wasm_code_changed();
 	user_flush(grand, s, e);
 	return KERN_SUCCESS;
 }

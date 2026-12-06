@@ -17,14 +17,14 @@ const WANT = 0, DONE = 1, RESUME = 2, PARKED = 16, SLOT = 64 * 1024, SNAP_BYTES 
 
 export class Smp {
   constructor(o, exports, log) {
-    this.cpu = o.cpu; this.ncpus = o.ncpus; this.ex = exports; this.log = log; this.others = o.others ?? null; this.fuzz = Number(o.fuzz ?? 0) | 0; this.fault = Number(o.fault ?? 0) | 0;
+    this.cpu = o.cpu; this.ncpus = o.ncpus; this.ex = exports; this.log = log; this.others = o.others ?? null; this.env = o.env ?? {}; this.fuzz = Number(o.fuzz ?? 0) | 0; this.fault = Number(o.fault ?? 0) | 0;
     this.shared = o.shared ?? { rpc: rpcBuffer(MAX_CPUS), clock: new SharedArrayBuffer(8), ctl: new SharedArrayBuffer(256), base: clockBase(), gpu: o.gpuChannel ?? null, snap: new SharedArrayBuffer(SNAP_BYTES) };
     this.ctl = new Int32Array(this.shared.ctl);
     this.snap = new Int32Array(this.shared.snap, 0, 64);
     this.epoch = 0;
     this.rpc = new RpcSet(this.shared.rpc, CPU0_CALLS, (t) => this.log(t));
     // host calls made without the kernel lock (XNU_SMP_HOST_UNLOCKED: a comma list, '' for none); see hook()
-    this.unlockedCalls = new Set((o.env?.XNU_SMP_HOST_UNLOCKED ?? 'disk_read,disk_write').split(',').filter(Boolean));
+    this.unlockedCalls = new Set((o.env?.XNU_SMP_HOST_UNLOCKED ?? 'disk_read,disk_write,gpu_submit,surface_cpu').split(',').filter(Boolean));
     this.imports = o.memory ? { env: { memory: o.memory } } : {};
     this.area = null; this.started = false; this.pool = null; this.stopped = null;
     const clock = makeClock({ shared: new BigInt64Array(this.shared.clock), base: this.shared.base, skew: () => this.area?.skew ?? 0n });
@@ -73,7 +73,7 @@ export class Smp {
       const f = host[n];
       if (typeof f !== 'function') continue;
       if (this.cpu === 0) Object.defineProperty(own, n, { value: f, configurable: true });
-      const only = UNLOCKED_WHEN[n];
+      const only = n === 'gpu_submit' && this.env.XNU_SMP_GPU_RANGE_UNLOCKED !== '0' ? null : UNLOCKED_WHEN[n];
       host[n] = (...a) => {
         if (Atomics.load(this.area.i32, G.lock / 4) !== 1 + this.cpu || (only && !only(a))) return f(...a);
         const ex = this.ex();

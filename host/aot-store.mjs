@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Where the whole-function compile keeps what it learned between visits (host/aot-worker.mjs): files named by the shared cache's UUID.
 // A browser (Worker): the origin's private file system (OPFS), directory "xnu-aot". Node: the directory XNU_AOT_DIR; none without it.
-// get(name) -> Uint8Array | null; put(name, bytes); remove(name); usage() -> bytes in all files. Each file is gzip: see gz/ungz.
+// get(name) -> Uint8Array | null; put(name, bytes); remove(name); usage() -> bytes in all files; list() -> [{name, size, mtime}]. Each file is gzip: see gz/ungz.
 const NODE = typeof globalThis.process?.versions?.node === 'string' && typeof globalThis.WorkerGlobalScope === 'undefined';
 
 async function pipe(bytes, stream) {
@@ -23,6 +23,7 @@ export async function openStore(env = {}) {
       async put(name, bytes) { const f = path.join(dir, name); fs.writeFileSync(f + '.tmp', bytes); fs.renameSync(f + '.tmp', f); },
       async remove(name) { try { fs.unlinkSync(path.join(dir, name)); } catch {} },
       async usage() { return fs.readdirSync(dir).reduce((n, f) => n + fs.statSync(path.join(dir, f)).size, 0); },
+      async list() { return fs.readdirSync(dir).filter((f) => !f.endsWith('.tmp')).map((f) => { const st = fs.statSync(path.join(dir, f)); return { name: f, size: st.size, mtime: st.mtimeMs }; }); },
     };
   }
   let root;
@@ -40,5 +41,6 @@ export async function openStore(env = {}) {
     },
     async remove(name) { try { await root.removeEntry(name); } catch {} },
     async usage() { let n = 0; for await (const [, h] of root.entries()) if (h.kind === 'file') n += (await h.getFile()).size; return n; },
+    async list() { const r = []; for await (const [name, h] of root.entries()) if (h.kind === 'file' && !name.endsWith('.tmp')) { const f = await h.getFile(); r.push({ name, size: f.size, mtime: f.lastModified }); } return r; },
   };
 }

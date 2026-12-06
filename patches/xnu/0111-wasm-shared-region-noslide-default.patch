@@ -1,0 +1,20 @@
+diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
+index 64d187a..471610f 100644
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -2288,6 +2288,15 @@ shared_region_map_and_slide_2_np(
+ 		slide_amount = 0;
+ 	}
+ #endif /* DEVELOPMENT || DEBUG */
++#if defined(__XNU_WASM__)
++	{
++		uint32_t sr_noslide = 1;
++		PE_parse_boot_argn("wasm_sr_noslide", &sr_noslide, sizeof(sr_noslide));
++		if (sr_noslide) {
++			slide_amount = 0;
++		}
++	}
++#endif /* __XNU_WASM__ */
+ 
+ 	/*
+ 	 * Fix up the mappings to reflect the desired slide.

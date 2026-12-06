@@ -117,6 +117,7 @@ void xnu_smp_clock_jump(smp_u64 ticks);         /* under the lock: adds to skew 
  */
 smp_u32 xnu_smp_user_enter(void);
 smp_u32 xnu_smp_user_exit(void);
+smp_u32 xnu_smp_timer_due(smp_u64 now);          /* this CPU's timer deadline is at or before `now` (counter ticks): no lock needed */
 smp_u32 xnu_smp_user_reenter(void);             /* after exit returned 0: open the window again; as enter, without the lock */
 
 /*

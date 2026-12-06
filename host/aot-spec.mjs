@@ -85,3 +85,13 @@ export function within(s, lo, hi) {
 
 export const size = (s) => 4 * s.words.length + 8 * (s.ents.length + s.alts.length) + 16 * s.runs.length;
 export const counts = (s) => ({ ents: s.ents.length, alts: s.alts.length, runs: s.runs.length, words: s.words.length });
+
+// Keep only entries/alts NOT in `skip` (a Set of PCs already installed in the base module).
+export function exclude(s, skip) {
+  return {
+    ents: s.ents.filter((x) => !skip.has(x)),
+    alts: s.alts.filter((x) => !skip.has(x)),
+    runs: s.runs,
+    words: s.words,
+  };
+}

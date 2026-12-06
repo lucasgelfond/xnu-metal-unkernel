@@ -62,8 +62,11 @@ dis $U com.apple.dmd com.apple.transparencyd com.apple.replicatord
 # tier 3: CPU burners measured over a TextEdit launch (docs/profile-2026-12-04.md): heard (accessibility hearing devices, 11-34 s of guest CPU per launch), coreaudiod (no audio hardware here: it waits for IOAudio matches, 13-26 s)
 dis $U com.apple.accessibility.heard com.apple.aps.heard
 dis $D com.apple.audio.coreaudiod
+# tier 4: idle boot CPU burners measured at Dock (49.3 CPU-s total): dasd (Duet Activity Scheduler, 30.1 s), WallpaperAgent/WallpaperAerialsExtension (9.1 s), mobileassetd (OTA assets, 4.1 s), axassetsd (accessibility voices, 3.3 s), eligibilityd (2.7 s)
+dis $D com.apple.dasd com.apple.mobileassetd com.apple.eligibilityd
+dis $U com.apple.wallpaper.agent com.apple.accessibility.axassetsd
 # the lists become the two disabled plists in one write each; existing labels keep their true/false (launchd's own entries, an older prep's), ours are set true
 mkplist() { f=$1; shift; { [ -s $f ] && plutil -convert xml1 -o - $f 2>/dev/null; } | /usr/bin/perl -e 'my %v; local $/; my $c = <STDIN> // ""; while ($c =~ m{<key>([^<]*)</key>\s*<(true|false)/>}g) { $v{$1} = $2 } $v{$_} = "true" for @ARGV; print qq{<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict>\n}; print "<key>$_</key><$v{$_}/>\n" for sort keys %v; print "</dict></plist>\n"' "$@" > $f.new && mv $f.new $f; }
 mkplist $D "${DL[@]}"; mkplist $U "${UL[@]}"
-touch /private/var/db/xnu-wasm-prep-v3
+touch /private/var/db/xnu-wasm-prep-v4
 echo multi-user prep done

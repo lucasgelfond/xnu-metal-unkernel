@@ -511,12 +511,21 @@ xnu_smp_user_reenter(void)
 	return open_window();
 }
 
+EXPORT smp_u32
+xnu_smp_timer_due(smp_u64 now)
+{
+	return load(&ME->deadline) <= now;
+}
+
 EXPORT void
 xnu_smp_set_root(smp_u64 root)
 {
+	/* With PGD-banked TLBs, switching address spaces preserves warm banks: answer any queued shootdowns
+	 * (including root==0 nested-pmap flushes) before switching away from the old root. */
+	if (load(&ME->flush_req) != ME->flush_ack) {
+		answer_flush();
+	}
 	store(&ME->root, root);
-	/* the kw_set_pgd that follows (no user code before it) drops every translation: what was asked so far is done */
-	store(&ME->flush_ack, load(&ME->flush_req));
 }
 
 EXPORT void
@@ -539,7 +548,8 @@ xnu_smp_shootdown(smp_u64 root, smp_u64 start, smp_u64 end)
 		}
 		/* the only requester is this CPU (the lock), so req moves only here */
 		mine[c] = p->flush_req + 1;
-		p->ring[mine[c] % XNU_SMP_RING].start = start;
+		/* Bit 63 marks nested/global (root == 0) shootdowns; private shootdowns (root != 0) only flush the active bank. */
+		p->ring[mine[c] % XNU_SMP_RING].start = start | (root == 0 ? (1ULL << 63) : 0);
 		p->ring[mine[c] % XNU_SMP_RING].end = end;
 		store(&p->flush_req, mine[c]);
 		asked |= 1u << c;

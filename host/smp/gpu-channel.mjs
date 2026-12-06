@@ -23,7 +23,7 @@ export function gpuChannel(sab, getArea, cpu, log) {
   const call = (id, a, unlocked = false) => rpc.call(getArea(), id, a, cpu, unlocked);
   return {
     present: (...a) => call(0, a) === 1,
-    surfaceCpu: (...a) => call(1, a) === 1,
+    surfaceCpu: (...a) => call(1, a, unlockedSubmit(getArea(), cpu)) === 1,
     submit: (...a) => { call(2, a, unlockedSubmit(getArea(), cpu)); },
     busy: () => false,      // the GPU Worker's own event loop does that work: nothing for the kernel's loop to yield for
     rpc,

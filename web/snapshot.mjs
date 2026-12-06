@@ -107,7 +107,7 @@ export async function codeHash() {
   return sha(new TextEncoder().encode(parts.join()));
 }
 
-const IGNORED_ENV = new Set(['XNU_TIMEOUT', 'XNU_STATS_MS', 'XNU_YIELD', 'XNU_SNAP_CODEC', 'XNU_SNAP_PAR', 'XNU_SNAP_UNIT', 'XNU_SNAP_FULL']);
+const IGNORED_ENV = new Set(['XNU_TIMEOUT', 'XNU_STATS_MS', 'XNU_YIELD', 'XNU_SNAP_CODEC', 'XNU_SNAP_PAR', 'XNU_SNAP_UNIT', 'XNU_SNAP_FULL', 'XNU_AOT']);
 // what a saved machine belongs to
 export async function machineStamp({ kernel, kwemu, env, wisp, gpu, adapter, disk, mode, smp = null }) {
   return {

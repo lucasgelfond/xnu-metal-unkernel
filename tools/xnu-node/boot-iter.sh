@@ -67,7 +67,8 @@ EMU=$(python3 "$ROOT/tools/xnu-link/export_addr.py" "$OUT/xnu-noasync.wasm" xnu_
 zig wasm-ld -mwasm64 --no-entry --import-memory --global-base="$EMU" -z stack-size=262144 --export-table --export=__data_end \
   $(for f in kw_cpu_init kw_run kw_set_pgd kw_flush_tlb_all kw_flush_tlb_range kw_clear_reservation \
       kw_abi_version kw_set_pac_keys kw_set_tpidrro kw_set_counter kw_set_isa kw_isa_supported kw_host_reset; do echo "--export=$f"; done) \
-  --export-if-defined=kw_debug_stats --export-if-defined=kw_debug_counts --export-if-defined=kw_debug_cpu_of_jit_buf --export-if-defined=kw_flush_tlb_range_pgd \
+  --export-if-defined=kw_debug_stats --export-if-defined=kw_debug_counts --export-if-defined=kw_debug_cpu_of_jit_buf --export-if-defined=kw_flush_tlb_range_pgd --export-if-defined=kw_code_changed --export-if-defined=kw_shared_code_changed --export-if-defined=kw_set_pgd_gen --export-if-defined=kw_bank_gen --export-if-defined=kw_set_shared_region --export-if-defined=kw_flush_tlb_range_gen \
+  $(for f in kw_aot_build kw_aot_reuse kw_aot_area kw_aot_link kw_aot_register kw_aot_translate kw_aot_collect kw_aot_config kw_aot_ready kw_aot_reset kw_aot_hbs kw_aot_seen_at kw_aot_snapshot kw_aot_counters kw_aot_peek; do echo "--export-if-defined=$f"; done) \
   "$KWEMU_O" -o "$OUT/kwemu64.wasm"
 case "$KWEMU_O" in
   *-jit.o) cp "$OUT/kwemu64.wasm" "$OUT/kwemu.wasm" ;;

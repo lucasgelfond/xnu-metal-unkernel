@@ -26,8 +26,8 @@ import { probePage, plan, probeInWorker, desktopBoot, gpuBlocker } from './compa
 
 const q = new URLSearchParams(location.search);
 const env = { XNU_TIMEOUT: '0', ...Object.fromEntries([...q].filter(([k]) => k.startsWith('XNU_'))) };   // interactive: no time limit
-// ?aot=1: whole-function compile of guest code in the background, with a cache that persists between visits (host/aot.mjs; needs a kwemu with it,
-// patches/kwemu 0025). Off by default. ?aot=0 forces it off.
+// ?aot=1 / ?aot=0: whole-function compile of guest code in the background, with a cache that persists between visits (host/aot.mjs; needs a kwemu
+// with it, patches/kwemu 0025). On by default in multi-user boots (web/worker.mjs); ?aot=0 forces it off.
 if (q.has('aot') && !('XNU_AOT' in env)) env.XNU_AOT = q.get('aot') === '1' ? '1' : '0';
 // Boot mode of a disk: the page's choice (single-user by default: a root shell in seconds, no daemons; multi-user:
 // launchd and the daemons, minutes today, a console shell "xnu-wasm# " at the end); ?multiuser=1, ?single=1 or

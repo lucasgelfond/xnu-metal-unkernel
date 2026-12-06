@@ -1,31 +1,22 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Whole-function compile of guest code in the background (kwemu patches/kwemu 0025, src/a64/jit/aot.zig). Off unless XNU_AOT=1
 // (the page's ?aot=1); a kwemu with the code but no registry area (no kw_aot_area call) does nothing.
-// The CPU keeps running on kwemu's interpreter and block JIT. kwemu counts the places `run` arrives at by a call, an
-// indirect jump or a loop and records the code it decodes; now and then (after a kw_run, never inside one) this host
-// takes a snapshot of every place past the threshold with the decoded code it reaches (kw_aot_snapshot: a spec with the
-// words, read from the guest's memory now) and sends it to the compile Worker (host/aot-worker.mjs, its own kwemu instance): it
-// merges the CPUs' specs and what an earlier visit kept (the persistent cache, see there), translates them into one wasm module
-// of whole functions (direct calls between them) and V8 compiles it there. The Worker sends the module to every CPU's
-// host; each registers it in its own kwemu (kw_aot_reset, instantiate, kw_aot_register), where it replaces the previous
-// one. Each function is checked against the guest's code before it first runs under a new chain generation (aot.zig validate),
-// so changed or unmapped code is never run.
-// Several CPUs (host/smp): CPU 0's host makes the Worker and one MessageChannel per CPU; the other CPUs get their end from
-// the pool's Worker object (a {type:'aot-port'} message), which each CPU's createAot listens for.
 //
 // env: XNU_AOT=1 on; XNU_AOT_THRESHOLD (16) arrivals before a place counts; XNU_AOT_MS (first snapshot after this
 // much host time, 4000; the gap doubles up to XNU_AOT_MAX_MS, 60000); XNU_AOT_MIB (registry area per CPU, 128);
 // XNU_AOT_CACHE=0 no persistent cache, XNU_AOT_CACHE_MIB (8) its cap, XNU_AOT_DIR (Node: where the cache lives),
-// XNU_AOT_MAX_WORDS (400000) the most code in one module (the threshold doubles for every snapshot over it).
-// createAot returns kwemu's imports (unkernel.kw_host_aot*) and afterRun(), to call after each kw_run.
+// XNU_AOT_MAX_WORDS (400000) the most code in one module; XNU_AOT_MODULES=0 disable stored modules (default ON),
+// XNU_AOT_MODULE_MIB (128) their cap; XNU_AOT_COALESCE_MS (1000) batch window across CPUs; XNU_AOT_MIN_GROWTH (0.25)
+// minimum growth ratio before replacing a warm installed module (protects V8 TurboFan); XNU_AOT_FREEZE=1 keep stored module fixed;
+// XNU_AOT_FLAGS (20) kw_aot_translate flags (F.exact_flags=4 | F.group=16).
 const NODE = typeof globalThis.process?.versions?.node === 'string' && typeof globalThis.WorkerGlobalScope === 'undefined';
 const SHARED_CACHE = 0x1_8000_0000n, SLIDE_MAX = 0x1000_0000n, SLIDE_STEP = 0x4000n;   // the shared region's start; the slide's range and grain
 
-export function createAot({ env = {}, log, worker: makeWorker, kwemuBytes, caps, smp = null }) {
+export function createAot({ env = {}, log, worker: makeWorker, kwemuMod = null, kwemuBytes = null, caps, smp = null }) {
   const on = env.XNU_AOT === '1';
   const cpuNo = smp?.cpu ?? 0, ncpus = smp?.ncpus ?? 1;
   let bytesArea = 0, kw = null, mem = null, kwTable = null, aot = null, big = true, cpu0 = null, area = 0n, word = 0n, specBuf = 0n;
-  let w = null, port = null, inFlight = 0, pending = null, next = 0, gap = Number(env.XNU_AOT_MS ?? 4000), seq = 0;
+  let w = null, port = null, inFlight = 0, pendingQueue = [], next = 0, gap = Number(env.XNU_AOT_MS ?? 4000), seq = 0;
   let ident = null, identSent = false, identTries = 0, identAt = 0;
   const maxGap = Number(env.XNU_AOT_MAX_MS ?? 60000), threshold = Number(env.XNU_AOT_THRESHOLD ?? 16);
   let curThreshold = threshold;
@@ -37,7 +28,12 @@ export function createAot({ env = {}, log, worker: makeWorker, kwemuBytes, caps,
 
   const listen = async (p, h) => { if (NODE) p.on('message', h); else p.onmessage = (e) => h(e.data); };
   function onMsg(m) {
-    if (m.t === 'module') pending = m;
+    if (m.t === 'module') {
+      // A full (non-overlay) module supersedes everything queued; an overlay supersedes only an earlier queued overlay.
+      if (!m.overlay) pendingQueue = [m];
+      else if (pendingQueue.length && pendingQueue[pendingQueue.length - 1].overlay) pendingQueue[pendingQueue.length - 1] = m;
+      else pendingQueue.push(m);
+    }
     else if (m.t === 'raise') { if (cpu0 !== null && curThreshold < 1024) { curThreshold *= 2; kw.exports.kw_aot_config(cpu0, (curThreshold | 0x40000000 | 0x08000000) >>> 0); log(`${tag} counting places with ${curThreshold} arrivals or more`); } }
     else if (m.t === 'err') { stats.failures++; log(`${tag} translation failed: ${m.text}`); }
     else if (m.t === 'log') { if (cpuNo === 0) log(m.text); }
@@ -62,7 +58,7 @@ export function createAot({ env = {}, log, worker: makeWorker, kwemuBytes, caps,
     if (cpuNo === 0) {
       w = makeWorker();
       w.onmessage = (e) => { if (e.data.err) { stats.failures++; log(`${tag} Worker: ${e.data.err}`); } };
-      w.postMessage({ init: { kwemu: kwemuBytes, caps: caps(), shared: !(mem.buffer instanceof ArrayBuffer), mem32: !big, env: aotEnv() } });
+      w.postMessage({ init: { kwemu: kwemuMod ?? kwemuBytes, kwemuBytes, caps: caps(), shared: !(mem.buffer instanceof ArrayBuffer), mem32: !big, env: aotEnv() } });
       for (let c = 0; c < ncpus; c++) {
         const ch = new MessageChannel();
         w.postMessage({ attach: c, port: ch.port1 }, [ch.port1]);
@@ -71,10 +67,24 @@ export function createAot({ env = {}, log, worker: makeWorker, kwemuBytes, caps,
     }
     log(`${tag} on: registry ${bytes >> 20} MiB at 0x${area.toString(16)}, threshold ${threshold}, first snapshot in ${gap} ms`);
   }
-  const aotEnv = () => ({ descCap: Math.floor(Math.min(((bytesArea - 8192) >> 3) & ~7, 8 << 20) / 8) - 1024, XNU_AOT_CACHE: env.XNU_AOT_CACHE, XNU_AOT_CACHE_MIB: env.XNU_AOT_CACHE_MIB, XNU_AOT_DIR: env.XNU_AOT_DIR, XNU_AOT_MAX_WORDS: env.XNU_AOT_MAX_WORDS });
+  const aotEnv = () => ({
+    descCap: Math.floor(Math.min(((bytesArea - 8192) >> 3) & ~7, 16 << 20) / 8) - 1024,
+    XNU_AOT_CACHE: env.XNU_AOT_CACHE,
+    XNU_AOT_CACHE_MIB: env.XNU_AOT_CACHE_MIB,
+    XNU_AOT_DIR: env.XNU_AOT_DIR,
+    XNU_AOT_MAX_WORDS: env.XNU_AOT_MAX_WORDS,
+    XNU_AOT_MODULES: env.XNU_AOT_MODULES,
+    XNU_AOT_MODULE_MIB: env.XNU_AOT_MODULE_MIB,
+    XNU_AOT_COALESCE_MS: env.XNU_AOT_COALESCE_MS,
+    XNU_AOT_MIN_GROWTH: env.XNU_AOT_MIN_GROWTH,
+    XNU_AOT_FREEZE: env.XNU_AOT_FREEZE,
+    XNU_AOT_FLAGS: env.XNU_AOT_FLAGS,
+    XNU_AOT_OVERLAY: env.XNU_AOT_OVERLAY,
+    XNU_AOT_OVERLAY_MIN: env.XNU_AOT_OVERLAY_MIN,
+  });
 
   // The shared cache's slide and UUID: its header (magic "dyld_v1", uuid at 0x58) is at the start of its first mapping,
-  // at 0x180000000 + slide, a multiple of 16 KiB below 256 MiB (the kernel draws it at the first process: vm_unix.c).
+  // at 0x180000000 + slide, a multiple of 16 KiB below 256 MiB (slide 0 with wasm_sr_noslide=1 -> first probe hits).
   function findCache() {
     const ex = kw.exports;
     if (!ex.kw_aot_peek) return null;
@@ -91,25 +101,34 @@ export function createAot({ env = {}, log, worker: makeWorker, kwemuBytes, caps,
     return null;
   }
 
-  function install() {
-    const d = pending; pending = null;
+  let nextSlot = 1, totalFuncs = 0;
+  function install(d) {
     const t0 = performance.now(), ex = kw.exports;
-    // the descriptor goes where kwemu reads it: its snapshot buffer (free between snapshots)
     const buf = specBuf;
     new BigUint64Array(mem.buffer, Number(buf), d.desc.length).set(d.desc);
-    ex.kw_aot_reset(cpu0);
-    const n = d.n, tbase = 1;
-    if (Number(aot.length) < tbase + n) aot.grow(idx(tbase + n - Number(aot.length)));
+    const n = d.n;
+    let tbase;
+    if (d.overlay && nextSlot > 1) {
+      tbase = nextSlot;
+    } else {
+      ex.kw_aot_reset(cpu0);
+      tbase = 1;
+      nextSlot = 1;
+      totalFuncs = 0;
+    }
     const lk = ex.kw_aot_link(cpu0, B(n));
     if (!lk) { stats.failures++; log(`${tag} registry full`); return; }
+    if (Number(aot.length) < tbase + n) aot.grow(idx(tbase + n - Number(aot.length)));
     const g = (v, t) => new WebAssembly.Global({ value: t }, t === 'i64' ? BigInt(v) : Number(v));
     const inst = new WebAssembly.Instance(d.module, { env: { memory: mem, table: kwTable, aot, base: g(0, 'i64'), link: g(lk, 'i64'), tbase: g(tbase, big ? 'i64' : 'i32') } });
-    kwTable.set(idx(Number(counters()[4])), inst.exports.f); // kwemu's `enter` slot
+    if (!d.overlay) kwTable.set(idx(Number(counters()[4])), inst.exports.f); // kwemu's `enter` slot
     const k = Number(ex.kw_aot_register(cpu0, buf, B(tbase), lk, 0n));
-    for (let i = tbase + n; i < Number(aot.length); i++) aot.set(idx(i), null); // the previous module's functions beyond
-    stats.modules++; stats.functions = k; stats.bytes = d.bytes; stats.translateMs += d.translateMs; stats.compileMs += d.compileMs;
+    nextSlot = tbase + n;
+    if (!d.overlay) for (let i = nextSlot; i < Number(aot.length); i++) aot.set(idx(i), null);
+    totalFuncs += k;
+    stats.modules++; stats.functions = totalFuncs; stats.bytes = d.bytes; stats.translateMs += d.translateMs; stats.compileMs += d.compileMs;
     stats.installMs += performance.now() - t0;
-    stats.last = `module ${d.seq}${d.cached ? ' (with kept code)' : ''}: ${k} functions (${d.insns} instructions), ${(d.bytes / 2 ** 20).toFixed(1)} MiB, translated ${d.translateMs.toFixed(0)} ms + compiled ${d.compileMs.toFixed(0)} ms in the Worker, installed in ${(performance.now() - t0).toFixed(1)} ms`;
+    stats.last = `module ${d.seq}${d.overlay ? ' (overlay)' : ''}${d.cached ? ' (with kept code)' : ''}${d.stored ? ' (stored module)' : ''}: ${k} functions (${d.insns} instructions), ${(d.bytes / 2 ** 20).toFixed(1)} MiB, translated ${d.translateMs.toFixed(0)} ms + compiled ${d.compileMs.toFixed(0)} ms in the Worker, installed in ${(performance.now() - t0).toFixed(1)} ms`;
     log(`${tag} ${stats.last}`);
   }
 
@@ -120,11 +139,11 @@ export function createAot({ env = {}, log, worker: makeWorker, kwemuBytes, caps,
   let said = 0;
   function afterRun() {
     if (cpu0 === null) return;
-    if (pending) install();
+    while (pendingQueue.length) install(pendingQueue.shift());
     const now = performance.now();
     if (env.XNU_AOT_REPORT_MS && now - said > Number(env.XNU_AOT_REPORT_MS)) { said = now; log(report()); }
     if (!port) return;
-    // the shared cache's identity, once: with the first spec (or alone, so that the Worker can translate what an earlier visit kept at once)
+    // the shared cache's identity, once: with the first spec (or alone, so that the Worker can install what an earlier visit kept at once)
     if (!ident && env.XNU_AOT_CACHE !== '0' && identTries < 200 && now >= identAt && kw.exports.kw_aot_peek) {
       identTries++; identAt = now + 250;
       const t0 = performance.now();
@@ -155,10 +174,10 @@ export function createAot({ env = {}, log, worker: makeWorker, kwemuBytes, caps,
   };
   return {
     imports, stats, afterRun, on,
+    ensureCpu(cpu) { if (on && cpu0 === null) setup(cpu); },
     attach(kwInstance, memory, table) {
       kw = kwInstance; mem = memory; kwTable = table;
       try { mem.grow(0n); } catch { big = false; }
-      // CPUs 1..: CPU 0's host sends this CPU's end of its channel to the Worker (the pool's Worker object)
       if (on && cpuNo > 0) {
         const got = (m) => { if (m?.type === 'aot-port') { port = m.port; listen(port, onMsg); } };
         if (NODE) import('node:worker_threads').then(({ parentPort }) => parentPort.on('message', got)); else globalThis.addEventListener('message', (e) => got(e.data));

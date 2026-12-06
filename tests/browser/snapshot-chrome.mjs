@@ -38,7 +38,7 @@ async function sh(cmd, ms = 120000) {
 const stats = (s) => JSON.stringify(s);
 const single = kind === 'single';
 const url = base + (single ? '?single=1&snapshot=1' : `?multiuser=1&gpu=1&fps=1&w32=0&XNU_DRAM_MIB=4096&snapshot=1`) + (phase === 'resume' ? '&resume=1' : '') + '&XNU_TIMEOUT=0' + (o('q') ? '&' + o('q') : '');   // --q 'cpus=1': more query
-const prompt = single ? /root# $/ : /console shell \(pid \d+\)\s*[^]*xnu-wasm# /;   // the desktop: the shell line follows the one-time prep boot
+const prompt = single ? /root# $/ : /(?:^|[\r\n]|\x1b\[[0-9;?]*[a-zA-Z])xnu-wasm# /;   // prompt (with optional readline escape), ignores <string>xnu-wasm# </string> during prep
 try {
   const tGoto = Date.now();
   await page.goto(url);

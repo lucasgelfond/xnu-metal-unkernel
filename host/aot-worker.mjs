@@ -1,21 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// The compile Worker of host/aot.mjs, the hub of whole-function compile. Its own kwemu instance (the kernel's kwemu.wasm over a
-// memory of its own) turns a spec (the places the CPUs reached, with the code they decoded: host/aot-spec.mjs) into one wasm
-// module (kw_aot_translate), and V8 compiles every function of it here (each is called once with cpu 0, which returns at once),
-// so that a CPU's thread only instantiates the module, whose code is shared.
-// One port per CPU (a MessageChannel the CPU's host holds the other end of). In: {t:'spec', cpu, spec, ident}; out to every
-// CPU: {t:'module', module, desc, n, ...} or {t:'err'}. The specs of all CPUs are merged (union), together with what an
-// earlier visit kept (the persistent cache below), into each module.
-//
-// The persistent cache (XNU_AOT_CACHE: on, default; XNU_AOT_CACHE_MIB: cap on what is kept, default 8): a module cannot be kept
-// across boots (it names guest addresses, and the shared cache's slide differs at every boot: the kernel draws it), but the
-// words of the code can: the part of the merged spec inside the shared cache, as offsets from the cache's start, gzip, in a file
-// named by the cache's UUID (host/aot-store.mjs: OPFS in a browser). The first CPU that reaches the shared cache finds its slide
-// and UUID (kw_aot_peek) and tells us; the file, if there, is moved to this boot's addresses and translated at once, without
-// waiting for the CPUs to count arrivals. Wrong code is never run: kwemu checks each function's words against the guest's memory
-// before it first runs (aot.zig validate), so a file of another cache build or of changed code only wastes the compile.
-// Messages in from the host: {init: {kwemu, caps, shared, mem32, env}}, {attach: cpu, port}. Node (worker_threads) and browsers.
-import { parse, build, merge, move, within, counts, size } from './aot-spec.mjs';
+// The compile Worker of host/aot.mjs, the hub of whole-function compile.
+// Improvements over initial prototype:
+//  - Computes kwVer from raw kwemuBytes even when the host passes a pre-compiled WebAssembly.Module (so stored modules actually work!).
+//  - Stores the compiled shared-cache-only module alongside `${uuid}.aot` so Boot 2+ hits OPFS immediately with 0 ms translate!
+//  - Coalesces multi-CPU snapshots into one rebuild and throttles replacements once a warm module is installed so V8 TurboFan keeps hot native code.
+import { parse, build, merge, move, within, counts, size, exclude } from './aot-spec.mjs';
 import { openStore, gz, ungz } from './aot-store.mjs';
 
 const node = typeof globalThis.process?.versions?.node === 'string' && typeof globalThis.WorkerGlobalScope === 'undefined';
@@ -23,16 +12,24 @@ const port = node ? (await import('node:worker_threads')).parentPort : globalThi
 const post = (m, t) => (node ? port.postMessage(m, t) : globalThis.postMessage(m, t));
 let ex = null, mem = null, cpu = 0n, caps = 0, shared = false, mem32 = false, env = {}, store = null;
 const MiB = 1n << 20n;
-// the layout of the private memory (kwemu's own data and stack sit below 64 MiB: its --global-base)
 const CPU = 64n * MiB, SPEC = 128n * MiB, RES = 120n * MiB, WORK = 256n * MiB, WORK_LEN = 512n * MiB, OUT = 768n * MiB, OUT_LEN = 256n * MiB, TOTAL = 1024n * MiB;
-const CACHE_BASE = 0x1_8000_0000, CACHE_SPAN = 0x1_0000_0000;   // the shared region (unslid): what the file keeps is inside it
+const CACHE_BASE = 0x1_8000_0000, CACHE_SPAN = 0x1_0000_0000;
 
 const ports = new Map(), parts = new Map();
 const fsm = node ? await import('node:fs') : null;
 const T = (...a) => { if (fsm && process.env.XNU_AOT_TRACE) fsm.writeSync(2, `[aot-worker ${(performance.now() / 1000).toFixed(1)}] ${a.join(' ')}\n`); };
-let ident = null, persisted = null, busy = false, dirty = false, seq = 0, last = '', loadedAt = 0, saved = '';
+let kwVer = null;
+let ident = null, persisted = null, busy = false, dirty = false, seq = 0, last = '', saved = '', savedWords = 0;
+let installedWords = 0, loadedStored = false, capped = false, coalesceTimer = null;
+let baseEntries = new Set(), overlayHistory = null, overlayFuncs = 0, overlaySeq = 0;
+let readyResolve;
+const ready = new Promise((r) => { readyResolve = r; });
 const stats = { saves: 0, saveBytes: 0, loadMs: 0, loaded: null };
 const say = (text) => { for (const p of ports.values()) p.postMessage({ t: 'log', text }); };
+
+const aotFlags = () => ((Number(env.XNU_AOT_FLAGS ?? 20)) | (1 << 30)) >>> 0;
+const modulesOn = () => env.XNU_AOT_MODULES !== '0';
+const maxWords = () => Number(env.XNU_AOT_MAX_WORDS ?? 420000);
 
 async function init(m) {
   T('init');
@@ -40,16 +37,20 @@ async function init(m) {
   const pages = Number(TOTAL / 65536n);
   mem = new WebAssembly.Memory({ initial: BigInt(pages), maximum: BigInt(pages), address: 'i64', shared });
   const nop = () => 0;
-  const inst = new WebAssembly.Instance(m.kwemu instanceof WebAssembly.Module ? m.kwemu : new WebAssembly.Module(m.kwemu), {
+  const mod = m.kwemu instanceof WebAssembly.Module ? m.kwemu : new WebAssembly.Module(m.kwemu);
+  const inst = new WebAssembly.Instance(mod, {
     env: { memory: mem },
     unkernel: { kw_host_jit_caps: () => caps, kw_host_jit_compile: () => -1, kw_host_jit_free: nop, kw_host_aot_base: () => 1, kw_host_aot: () => -1, kw_host_aot_ready: nop, kw_host_aot_want: nop },
   });
   ex = inst.exports;
   cpu = CPU;
   ex.kw_cpu_init(cpu);
-  ex.kw_set_isa(cpu, ex.kw_isa_supported() | (1n << 8n) | (1n << 9n)); // as the kernel: PAuth, its instructions as no-ops
+  ex.kw_set_isa(cpu, ex.kw_isa_supported() | (1n << 8n) | (1n << 9n));
   if (env.XNU_AOT_CACHE !== '0') store = await openStore(env).catch(() => null);
-  T('init done, store', store?.kind);
+  const rawBytes = m.kwemuBytes ?? (m.kwemu instanceof WebAssembly.Module ? null : m.kwemu);
+  if (rawBytes) kwVer = (await sha256(rawBytes)).slice(0, 16);
+  T('init done, store', store?.kind, 'kwVer', kwVer);
+  readyResolve();
 }
 
 function attach(c, p) {
@@ -60,16 +61,28 @@ function attach(c, p) {
 
 async function onPort(c, m) {
   if (m.t !== 'spec') return;
+  await ready;
   T('spec from cpu', c, m.spec.length, 'u64', m.ident ? JSON.stringify(m.ident) : '');
+  let gotPersisted = false;
   try {
-    parts.set(c, parse(m.spec));
-    if (m.ident && !ident) { ident = m.ident; await load(); }
+    const parsed = parse(m.spec);
+    if (parsed.ents.length || parsed.alts.length) parts.set(c, parsed);
+    if (m.ident && !ident) { ident = m.ident; await load(); gotPersisted = !!persisted; }
   } catch (e) { post({ err: `spec of cpu ${c}: ${e.message}\n${e.stack}` }); return; }
   dirty = true;
-  kick();
+  // Immediate install on warm-cache discovery; coalesce multi-CPU snapshots otherwise so all CPUs merge into one module.
+  if (gotPersisted && seq === 0) {
+    if (coalesceTimer) { clearTimeout(coalesceTimer); coalesceTimer = null; }
+    kick();
+  } else {
+    const waitMs = Number(env.XNU_AOT_COALESCE_MS ?? 1000);
+    if (waitMs <= 0) kick();
+    else if (!coalesceTimer) {
+      coalesceTimer = setTimeout(() => { coalesceTimer = null; kick(); }, waitMs);
+    }
+  }
 }
 
-// what an earlier visit kept for this shared cache, moved to this boot's addresses
 async function load() {
   if (!store) return;
   const t0 = performance.now();
@@ -80,8 +93,9 @@ async function load() {
     if (b.length & 7) throw new Error('bad length');
     const spec = new BigUint64Array(b.buffer, b.byteOffset, b.length / 8);
     persisted = parse(spec);
-    if (persisted.words.length > Number(env.XNU_AOT_MAX_WORDS ?? 400000)) throw new Error(`${persisted.words.length} words, over XNU_AOT_MAX_WORDS`);
+    if (persisted.words.length > maxWords()) throw new Error(`${persisted.words.length} words, over XNU_AOT_MAX_WORDS`);
     saved = key(persisted);
+    savedWords = persisted.words.length;
     stats.loaded = `${gzb.length} bytes, ${JSON.stringify(counts(persisted))}`;
   } catch (e) { stats.loaded = `unusable (${e.message})`; persisted = null; await store.remove(`${ident.uuid}.aot`).catch(() => {}); }
   stats.loadMs = performance.now() - t0;
@@ -107,14 +121,32 @@ async function run() {
   if (!list.length) return;
   let merged = list.length === 1 ? list[0] : merge(list);
   if (!merged.ents.length && !merged.alts.length) return;
-  // A module is some 150 bytes of wasm per instruction, and its descriptor (below) some 2-4 words per instruction: the CPUs are told to
-  // count only hotter places when their own snapshots alone pass XNU_AOT_MAX_WORDS (default 400000, ~60 MiB), or when the descriptor does not fit.
-  const max = Number(env.XNU_AOT_MAX_WORDS ?? 400000);
+  const max = maxWords();
   if (parts.size && [...parts.values()].some((x) => x.words.length > max)) for (const p of ports.values()) p.postMessage({ t: 'raise' });
   const k = key(merged);
   if (k === last) return;
+
+  // Protect V8 TurboFan: once a warm module is installed (or we already hit the registry cap), do not wipe & replace it
+  // unless it grows substantially (or if XNU_AOT_FREEZE=1 is set on a warm stored module).
+  // Instead, compile newly-discovered non-base functions (e.g. WindowServer, TextEdit, Dock, Finder) into a small
+  // second overlay module appended after Module 1 without resetting Module 1's hot TurboFan code!
+  const minGrowth = Number(env.XNU_AOT_MIN_GROWTH ?? 0.25);
+  const frozen = env.XNU_AOT_FREEZE === '1' && loadedStored;
+  const overlayOn = env.XNU_AOT_OVERLAY !== '0' && (loadedStored || installedWords >= 100000);
+  if (seq > 0 && (capped || frozen || overlayOn || installedWords >= max * 0.85 || (installedWords >= 20000 && merged.words.length < installedWords * (1 + minGrowth)))) {
+    last = k;
+    if (ident && store) await save(merged, slideBase);
+    if (overlayOn && parts.size > 0 && overlaySeq < 4) {
+      await runOverlay();
+    }
+    return;
+  }
+  if (merged.words.length > max) {
+    // Cap cleanly to persisted or stop growing past maxWords so we never thrash descriptor overflow.
+    if (seq > 0) { capped = true; last = k; if (ident && store) await save(merged, slideBase); return; }
+  }
   last = k;
-  // (a module's descriptor goes to the snapshot buffer of each CPU's registry, which holds env.descCap u64: the functions' words, some 4x the code)
+
   let r = null;
   const tries = [merged];
   for (let i = 0; i < tries.length; i++) {
@@ -124,8 +156,9 @@ async function run() {
     r = await translate(spec);
     T('translated', r?.n, 'functions', 'descriptor', r?.desc.length, 'of', env.descCap);
     if (!r || r.desc.length <= (env.descCap ?? Infinity)) { merged = cand; break; }
-    say(`[aot] descriptor of ${r.desc.length} u64 does not fit the registry's ${env.descCap}: ${i === 0 ? 'trying less code' : 'nothing translated'}`);
+    say(`[aot] descriptor of ${r.desc.length} u64 does not fit the registry's ${env.descCap}: ${i === 0 ? 'trying less code' : 'stopping growth'}`);
     r = null;
+    capped = true;
     for (const p of ports.values()) p.postMessage({ t: 'raise' });
     if (i === 0) {
       for (const x of [persisted && ident ? move(persisted, slideBase) : null, parts.size ? merge([...parts.values()]) : null]) if (x && x.words.length < cand.words.length) tries.push(x);
@@ -133,50 +166,154 @@ async function run() {
     }
   }
   if (!r || !r.n) return;
-  for (const p of ports.values()) p.postMessage({ t: 'module', ...r, seq: ++seq, cached: !!persisted }); // a Module is shared with every CPU's thread
-  say(`[aot] module ${seq}: ${r.n} functions, ${(r.bytes / 2 ** 20).toFixed(1)} MiB, spec ${JSON.stringify(counts(merged))}${persisted ? ' (with the kept code)' : ''}`);
+  installedWords = merged.words.length;
+  baseEntries = new Set([...merged.ents, ...merged.alts]);
+  overlayHistory = null; overlayFuncs = 0; overlaySeq = 0;
+  if (r.stored) loadedStored = true;
+  for (const p of ports.values()) p.postMessage({ t: 'module', ...r, seq: ++seq, overlay: false, cached: !!persisted });
+  say(`[aot] module ${seq}: ${r.n} functions, ${(r.bytes / 2 ** 20).toFixed(1)} MiB, spec ${JSON.stringify(counts(merged))}${persisted ? ' (with the kept code)' : ''}${r.stored ? ', module from the store' : ''}`);
   if (ident && store) await save(merged, slideBase);
 }
 
-// keep the part of the merged spec inside the shared cache, as offsets from its start (at most XNU_AOT_CACHE_MIB of it)
+// Compile newly-discovered functions (app binaries + new shared-cache funcs not yet in Module 1 or prior overlays)
+// into an append-only incremental overlay module, keeping all prior modules' hot TurboFan code and table slots untouched.
+async function runOverlay() {
+  const src = [...parts.values()];
+  if (overlayHistory) src.push(overlayHistory);
+  const live = src.length === 1 ? src[0] : merge(src);
+  const ov = exclude(live, baseEntries);
+  const nf = ov.ents.length + ov.alts.length;
+  const minNew = Number(env.XNU_AOT_OVERLAY_MIN ?? 400);
+  if (nf < minNew) return;
+  if (overlayFuncs + nf > Number(env.XNU_AOT_OVERLAY_MAX ?? 16000)) return;
+  if (ov.words.length > maxWords()) return;
+  const spec = build(ov);
+  const t0 = performance.now();
+  let raw;
+  try { raw = translateRaw(spec); } catch (e) { say(`[aot] overlay translate skipped: ${e.message}`); return; }
+  if (!raw.n || raw.desc.length > (env.descCap ?? Infinity)) return;
+  const t1 = performance.now();
+  const module = await WebAssembly.compile(raw.bytes);
+  await warm(module, raw.n);
+  const compileMs = performance.now() - t1;
+  overlayHistory = live;
+  for (const pc of ov.ents) baseEntries.add(pc);
+  for (const pc of ov.alts) baseEntries.add(pc);
+  overlayFuncs += raw.n;
+  overlaySeq++;
+  const msg = { t: 'module', module, desc: raw.desc, n: raw.n, bytes: raw.bytes.length, insns: raw.insns, translateMs: t1 - t0, compileMs, stored: false, seq: ++seq, overlay: true, cached: false };
+  for (const p of ports.values()) p.postMessage(msg);
+  say(`[aot] overlay ${overlaySeq} (module ${seq}): +${raw.n} functions (${raw.insns} instructions, total overlay ${overlayFuncs}), ${(raw.bytes.length / 2 ** 20).toFixed(1)} MiB, translated ${(t1 - t0).toFixed(0)} ms + compiled ${compileMs.toFixed(0)} ms`);
+}
+
+// Keep the part of the merged spec inside the shared cache (as offsets from its start), AND pre-store its
+// compiled wasm module at slideBase so the next boot hits OPFS immediately with 0 ms translate!
 async function save(merged, slideBase) {
   const inside = within(merged, slideBase, slideBase + CACHE_SPAN);
   if (!inside.runs.length) return;
   const rel = move(inside, -slideBase);
   const k = key(rel);
   if (k === saved) return;
-  if (rel.words.length > Number(env.XNU_AOT_MAX_WORDS ?? 400000)) return;   // (a kept file must make a module of its own)
+  // Avoid churning OPFS & CPU for tiny <5% deltas once we already have a persisted shared-cache spec.
+  if (savedWords > 0 && rel.words.length < savedWords * 1.05) return;
+  if (rel.words.length > maxWords()) return;
   const cap = Number(env.XNU_AOT_CACHE_MIB ?? 8) * 2 ** 20;
-  if (size(rel) > cap * 1.0 * 4) { say(`[aot] cache not saved: ${(size(rel) / 2 ** 20).toFixed(1)} MiB of code is over the cap of ${cap / 2 ** 20} MiB (gzip ~4x)`); return; }
+  if (size(rel) > cap * 4) { say(`[aot] cache not saved: ${(size(rel) / 2 ** 20).toFixed(1)} MiB of code is over the cap of ${cap / 2 ** 20} MiB (gzip ~4x)`); return; }
   const t0 = performance.now();
   const b = build(rel);
   const z = await gz(new Uint8Array(b.buffer, b.byteOffset, b.byteLength));
   if (z.length > cap) { say(`[aot] cache not saved: ${(z.length / 2 ** 20).toFixed(1)} MiB gzip is over the cap of ${cap / 2 ** 20} MiB`); return; }
+
+  // Store the shared-cache-only module BEFORE writing `${ident.uuid}.aot` so any saved `.aot` always has a matching `mod-*.bin` ready on next boot!
+  if (modulesOn() && kwVer) {
+    try {
+      const scSpec = build(inside);
+      const scKey = await moduleKey(scSpec);
+      if (scKey && !(await store.get(scKey))) {
+        const tm0 = performance.now();
+        const raw = translateRaw(scSpec);
+        await saveModule(scKey, raw.bytes, raw.desc, raw.n, raw.insns);
+        say(`[aot] stored shared-cache module ${scKey}: ${raw.n} functions, ${(raw.bytes.length / 2 ** 20).toFixed(1)} MiB in ${(performance.now() - tm0).toFixed(0)} ms`);
+      }
+    } catch (e) {
+      say(`[aot] shared-cache module store skipped: ${e.message}`);
+    }
+  }
+
   await store.put(`${ident.uuid}.aot`, z);
-  saved = k; stats.saves++; stats.saveBytes = z.length;
+  saved = k; savedWords = rel.words.length; stats.saves++; stats.saveBytes = z.length;
   const total = await store.usage().catch(() => -1);
   say(`[aot] cache saved: ${z.length} bytes gzip (${JSON.stringify(counts(rel))}) in ${(performance.now() - t0).toFixed(0)} ms; ${total} bytes in the store`);
 }
 
-async function translate(spec) {
-  const t0 = performance.now();
-  new BigUint64Array(mem.buffer, Number(SPEC), spec.length).set(spec);
-  const len = Number(ex.kw_aot_translate(cpu, SPEC, (20 | 1 << 30) >>> 0, WORK, WORK_LEN, OUT, OUT_LEN, RES));
-  if (!len) throw new Error('kw_aot_translate failed');
-  const res = new BigUint64Array(mem.buffer, Number(RES), 4);
-  const bytes = new Uint8Array(mem.buffer, Number(OUT), len).slice();
-  const desc = new BigUint64Array(mem.buffer, Number(res[0]), Number(res[1])).slice();
-  const n = Number(desc[0]);
-  const t1 = performance.now();
-  const module = await WebAssembly.compile(bytes);
-  // compile every function now, here: instantiate over stand-ins and call each with cpu 0
+const MOD_FORMAT = 2, MOD_MAGIC = 0x414f5431;
+const hex = (b) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, '0')).join('');
+async function sha256(bytes) { return hex(await crypto.subtle.digest('SHA-256', bytes)); }
+async function moduleKey(spec) {
+  if (!store || !kwVer || !modulesOn()) return null;
+  const h = await sha256(new Uint8Array(spec.buffer, spec.byteOffset, spec.byteLength));
+  return `mod-f${MOD_FORMAT}-${kwVer}-c${caps}-fl${aotFlags()}${mem32 ? 'm' : ''}-${h.slice(0, 32)}.bin`;
+}
+async function loadModule(key) {
+  const f = await store.get(key);
+  if (!f || f.length < 32) return null;
+  const [magic, n, insns, dlen, blen] = new Uint32Array(f.buffer, f.byteOffset, 5);
+  if (magic !== MOD_MAGIC || 32 + dlen * 8 + blen !== f.length) { await store.remove(key).catch(() => {}); return null; }
+  const desc = new BigUint64Array(f.buffer.slice(f.byteOffset + 32, f.byteOffset + 32 + dlen * 8));
+  return { bytes: f.subarray(32 + dlen * 8), desc, n, insns };
+}
+async function saveModule(key, bytes, desc, n, insns) {
+  const cap = Number(env.XNU_AOT_MODULE_MIB ?? 128) * 2 ** 20;
+  if (32 + desc.length * 8 + bytes.length > cap) return;
+  const f = new Uint8Array(32 + desc.length * 8 + bytes.length);
+  new Uint32Array(f.buffer, 0, 5).set([MOD_MAGIC, n, insns, desc.length, bytes.length]);
+  f.set(new Uint8Array(desc.buffer, desc.byteOffset, desc.byteLength), 32);
+  f.set(bytes, 32 + desc.length * 8);
+  await store.put(key, f);
+  const mods = (await store.list()).filter((e) => e.name.startsWith('mod-')).sort((a, b) => b.mtime - a.mtime);
+  let tot = 0;
+  for (const [i, e] of mods.entries()) { tot += e.size; if (i >= 1 && tot > cap) await store.remove(e.name).catch(() => {}); }
+}
+
+async function warm(module, n) {
   const idx = mem32 ? 'i32' : 'i64', I = (v) => (mem32 ? Number(v) : BigInt(v));
   const sm = new WebAssembly.Memory({ initial: I(1), maximum: I(1), address: idx, shared: (caps & 8) !== 0 });
   const tab = () => new WebAssembly.Table({ element: 'anyfunc', initial: I(1 + n + 2), address: idx });
   const aot = tab(), g = (v, t) => new WebAssembly.Global({ value: t }, t === 'i64' ? BigInt(v) : Number(v));
   new WebAssembly.Instance(module, { env: { memory: sm, table: tab(), aot, base: g(0, 'i64'), link: g(0, 'i64'), tbase: g(1, idx) } });
   for (let i = 1; i <= n; i++) aot.get(I(i))?.(0n, 0n, 0n, 0n);
-  return { module, desc, n, bytes: len, insns: Number(res[2]), translateMs: t1 - t0, compileMs: performance.now() - t1 };
+}
+
+function translateRaw(spec) {
+  new BigUint64Array(mem.buffer, Number(SPEC), spec.length).set(spec);
+  const len = Number(ex.kw_aot_translate(cpu, SPEC, aotFlags(), WORK, WORK_LEN, OUT, OUT_LEN, RES));
+  if (!len) throw new Error('kw_aot_translate failed');
+  const res = new BigUint64Array(mem.buffer, Number(RES), 4);
+  const bytes = new Uint8Array(mem.buffer, Number(OUT), len).slice();
+  const desc = new BigUint64Array(mem.buffer, Number(res[0]), Number(res[1])).slice();
+  return { bytes, desc, n: Number(desc[0]), insns: Number(res[2]) };
+}
+
+async function translate(spec) {
+  const t0 = performance.now();
+  const key = await moduleKey(spec).catch(() => null);
+  const hit = key ? await loadModule(key).catch(() => null) : null;
+  if (seq === 0 && persisted && !hit && key) {
+    const have = (await store.list().catch(() => [])).filter((e) => e.name.startsWith('mod-')).map((e) => e.name);
+    say(`[aot] stored module miss: want ${key}, have [${have.join(', ')}]`);
+  }
+  if (hit) {
+    const t1 = performance.now();
+    const module = await WebAssembly.compile(hit.bytes);
+    await warm(module, hit.n);
+    return { module, desc: hit.desc, n: hit.n, bytes: hit.bytes.length, insns: hit.insns, translateMs: t1 - t0, compileMs: performance.now() - t1, stored: true };
+  }
+  const raw = translateRaw(spec);
+  const t1 = performance.now();
+  const module = await WebAssembly.compile(raw.bytes);
+  await warm(module, raw.n);
+  if (key && store) saveModule(key, raw.bytes, raw.desc, raw.n, raw.insns).catch(() => {});
+  return { module, desc: raw.desc, n: raw.n, bytes: raw.bytes.length, insns: raw.insns, translateMs: t1 - t0, compileMs: performance.now() - t1, stored: false };
 }
 
 const handle = async (m) => {

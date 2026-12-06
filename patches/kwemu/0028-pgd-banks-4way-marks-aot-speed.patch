@@ -1,0 +1,1787 @@
+diff --git a/include/kw_emu.h b/include/kw_emu.h
+index 1196b32..ee79f6f 100644
+--- a/include/kw_emu.h
++++ b/include/kw_emu.h
+@@ -184,9 +184,21 @@ uint32_t kw_run(struct kw_cpu *cpu, struct kw_regs *regs);
+ 
+ /* Switch address space: sets cpu->pgd, drops the TLB and the exclusive monitor. */
+ void kw_set_pgd(struct kw_cpu *cpu, uint64_t pgd);
++/*
++ * Switch address space using PGD-banked TLBs: `gen` is a non-zero generation
++ * tag owned by the kernel for `pgd` (monotonic across pmap creation and every
++ * PTE downgrade/removal on `pgd`). While (pgd, gen) matches one of this CPU's
++ * cached TLB banks, that bank's read/write/exec translations stay warm across
++ * address-space switches; gen == 0 behaves like kw_set_pgd (always flush).
++ */
++void kw_set_pgd_gen(struct kw_cpu *cpu, uint64_t pgd, uint64_t gen);
+ 
+ void kw_flush_tlb_all(struct kw_cpu *cpu);
+ void kw_flush_tlb_range(struct kw_cpu *cpu, uint64_t start, uint64_t end);
++/* Flush [start, end) in the active bank and advance its generation tag to `gen`
++ * (non-zero) so the active CPU keeps the rest of its bank while other CPUs with
++ * an inactive bank for this pgd miss on their next kw_set_pgd_gen. */
++void kw_flush_tlb_range_gen(struct kw_cpu *cpu, uint64_t start, uint64_t end, uint64_t gen);
+ 
+ /*
+  * Validation epoch (src/a64/jit/aot.zig `validate`, docs/validation-epoch.md).
+diff --git a/src/a64/jit/aot.zig b/src/a64/jit/aot.zig
+index 2817390..0c41137 100644
+--- a/src/a64/jit/aot.zig
++++ b/src/a64/jit/aot.zig
+@@ -60,7 +60,7 @@ pub const Ent = extern struct { pc: u64, gen: u32, slot: u32 };
+ const Range = struct { pc: u64, words: []const u32 };
+ /// `alt`: a place inside functions (a loop head, a return site) that `run` may
+ /// enter; the code from there on, as a function of its own. No code ends at it.
+-const Func = struct { entry: u64, ent: u32, ranges: []const Range = &.{}, ok: bool = false, alt: bool = false };
++const Func = struct { entry: u64, ent: u32, ranges: []const Range = &.{}, ok: bool = false, alt: bool = false, writes: Regs = .{ .x = 0xffff_ffff, .v = 0xffff_ffff, .flags = true } };
+ 
+ /// Kept in struct kw_cpu (state.Priv.aot); the rest in the work memory.
+ pub const Root = struct {
+@@ -116,7 +116,7 @@ pub const Cl = struct {
+ /// What one installed function was translated from.
+ /// The memo of the last full check (`validate`): both epochs then, and a hash of the host pages the ranges were found
+ /// on (sig, never 0 once set: 0 is no memo).
+-const RFunc = extern struct { nr: u32, roff: u32, lep: u64 = 0, gep: u64 = 0, sig: u64 = 0 }; // ranges at Reg.ranges[roff ..][0..nr]
++const RFunc = extern struct { nr: u32, roff: u32, lep: u64 = 0, gep: u64 = 0, sig: u64 = 0, gen_ptr: u64 = 0 }; // ranges at Reg.ranges[roff ..][0..nr]
+ const RRange = extern struct { pc: u64, n: u32, woff: u32 }; // words at Reg.words[woff ..][0..n]
+ pub const Reg = struct {
+     tab: [*]Ent, // cap entries
+@@ -189,7 +189,7 @@ pub fn setArea(cpu: *Cpu, area: u64, len: u64) bool {
+     // a fixed split: table 1/8 (entries of 16 + 4 bytes), functions, ranges, link tables, the rest words
+     const room = end - at;
+     var cap: u64 = 1024;
+-    while (cap * 2 * 20 <= room / 8) cap *= 2;
++    while (cap * 2 * 32 <= room / 8) cap *= 2;
+     const max_f = cap / 2;
+     const max_r = max_f * 8;
+     const max_l = max_f * 2;
+@@ -202,9 +202,9 @@ pub fn setArea(cpu: *Cpu, area: u64, len: u64) bool {
+     const hot = take(&at, hcap * @sizeOf(Hot));
+     const scap = cap * 2;
+     const seen = take(&at, scap * @sizeOf(Seen));
+-    // collect's scratch and output: an eighth of the area each, at most 16 and 4 MiB
++    // collect's scratch and output: up to 32 MiB scratch and 16 MiB descriptor/snapshot buffer
+     const sl = @min(room / 4, 32 << 20);
+-    const ol = @min(room / 8, 8 << 20) & ~@as(u64, 7);
++    const ol = @min(room / 8, 16 << 20) & ~@as(u64, 7);
+     const scr = take(&at, sl);
+     const so = take(&at, ol);
+     if (at >= end) return false;
+@@ -249,6 +249,17 @@ const sig_mul: u64 = 0x9e37_79b9_7f4a_7c15;
+ /// local epoch stands: everything that drops them bumps it), a flush or a retire, IC IVAU on any CPU, and the
+ /// kernel's changes (kw_code_changed). What it does not see: another CPU's or a device's store into code without
+ /// IC IVAU, which the architecture does not promise to be seen either.
++inline fn isSharedFunc(cpu: *const Cpu, r: *const Reg, f: *const RFunc) bool {
++    if (cpu.priv.shared_active == 0) return false;
++    const lo = cpu.priv.shared_start;
++    const hi = cpu.priv.shared_end;
++    if (lo >= hi) return false;
++    for (r.ranges[f.roff..][0..f.nr]) |rg| {
++        if (rg.pc < lo or rg.pc + 4 * @as(u64, rg.n) > hi) return false;
++    }
++    return true;
++}
++
+ fn validate(cpu: *Cpu, r: *Reg, e: *Ent) bool {
+     const i = r.fi[(@intFromPtr(e) - @intFromPtr(r.tab)) / @sizeOf(Ent)];
+     if (i == none) return false;
+@@ -271,7 +282,9 @@ fn validate(cpu: *Cpu, r: *Reg, e: *Ent) bool {
+             if (!ok) break;
+         }
+         if (ok and (sig | 1) == f.sig) {
+-            e.gen = @truncate(cpu.priv.chain_gen);
++            const g = if (isSharedFunc(cpu, r, f)) cpu.priv.shared_gen_cmp else cpu.priv.chain_gen_cmp;
++            e.gen = g;
++            if (f.gen_ptr != 0) @as(*u32, @ptrFromInt(f.gen_ptr)).* = g;
+             cpu.priv.a64.aot.n_validate += 1;
+             cpu.priv.a64.aot.n_fast += 1;
+             return true;
+@@ -294,14 +307,16 @@ fn validate(cpu: *Cpu, r: *Reg, e: *Ent) bool {
+                 if (Cpu.hostRead(u32, h + 4 * j) != ws[k + j]) return false;
+                 mask |= @as(u64, 1) << @intCast(((pc + 4 * j) & 4095) >> 6);
+             }
+-            cpu.markCode(h & ~@as(u64, 4095), mask);
++            cpu.markCodeAot(h & ~@as(u64, 4095), mask);
+             k += n;
+         }
+     }
+     f.lep = lep;
+     f.gep = gep;
+     f.sig = sig | 1;
+-    e.gen = @truncate(cpu.priv.chain_gen);
++    const g = if (isSharedFunc(cpu, r, f)) cpu.priv.shared_gen_cmp else cpu.priv.chain_gen_cmp;
++    e.gen = g;
++    if (f.gen_ptr != 0) @as(*u32, @ptrFromInt(f.gen_ptr)).* = g;
+     cpu.priv.a64.aot.n_validate += 1;
+     return true;
+ }
+@@ -311,12 +326,12 @@ pub const none: u32 = std.math.maxInt(u32);
+ pub inline fn slotFor(cpu: *Cpu, pc: u64) u32 {
+     const r = reg(cpu) orelse return none;
+     const e = &r.tab[(pc >> 2) & (r.cap - 1)];
+-    if (e.pc == pc and e.gen == @as(u32, @truncate(cpu.priv.chain_gen))) return e.slot;
++    if (e.pc == pc and (e.gen == cpu.priv.shared_gen_cmp or e.gen == cpu.priv.chain_gen_cmp)) return e.slot;
+     return slowSlot(cpu, r, pc);
+ }
+ noinline fn slowSlot(cpu: *Cpu, r: *Reg, pc: u64) u32 {
+     const e = lookupEnt(r, pc) orelse return none;
+-    if (e.gen != @as(u32, @truncate(cpu.priv.chain_gen)) and !validate(cpu, r, e)) return none;
++    if (e.gen != cpu.priv.shared_gen_cmp and e.gen != cpu.priv.chain_gen_cmp and !validate(cpu, r, e)) return none;
+     return e.slot;
+ }
+ 
+@@ -704,7 +719,7 @@ pub fn register(cpu: *Cpu, desc: [*]const u64, base: u64, lk: u64, delta: u64) u
+         var fi: u32 = none;
+         if (ok and r.nf < r.max_f and r.nr + nr <= r.max_r and r.nw + nw <= r.max_w) {
+             fi = @intCast(r.nf);
+-            r.funcs[r.nf] = .{ .nr = @intCast(nr), .roff = @intCast(r.nr) };
++            r.funcs[r.nf] = .{ .nr = @intCast(nr), .roff = @intCast(r.nr), .gen_ptr = @intFromPtr(&links[i]) };
+             r.nf += 1;
+             var w: usize = 0;
+             for (rs[0..nr]) |x| {
+@@ -716,10 +731,11 @@ pub fn register(cpu: *Cpu, desc: [*]const u64, base: u64, lk: u64, delta: u64) u
+                 w += k;
+             }
+         } else if (ok) r.full += 1;
+-        // a generation that is not current: validated before its first use
+-        e.?.* = .{ .pc = entry, .gen = @truncate(cpu.priv.chain_gen -% 1), .slot = @intCast(base + i) };
++        // 0 never matches chain_gen_cmp (1..0x40000000) or shared_gen_cmp (0x80000001..0xc0000000 / 0xffffffff)
++        e.?.* = .{ .pc = entry, .gen = 0, .slot = @intCast(base + i) };
+         r.fi[ei] = fi;
+-        links[i] = @intFromPtr(e.?);
++        // Pack low32=gen (0), high32=ei so guard() checks gen directly in L2-hot links[] without chasing r.tab!
++        links[i] = @as(u64, @intCast(ei)) << 32;
+         done += 1;
+     }
+     return done;
+@@ -753,17 +769,17 @@ pub noinline fn enter(cpu: *Cpu, x: [*]u64, slot: u32, jl: u64) u64 {
+     packFlags(cpu, x);
+     return r;
+ }
+-const max_depth = 400;
++const max_depth = 128;
+ 
+ fn hFill(_: u64, cpu: u64, va: u64, k: u64) callconv(.c) u64 {
+     const cp: *Cpu = @ptrFromInt(@as(usize, @intCast(cpu)));
+     cp.priv.a64.aot.n_fill += 1;
+     return cp.aotHost(va, k & 0xfff, k >> 12 != 0);
+ }
+-fn hValidate(_: u64, cpu: u64, ent: u64, _: u64) callconv(.c) u64 {
++fn hValidate(_: u64, cpu: u64, ei: u64, _: u64) callconv(.c) u64 {
+     const cp: *Cpu = @ptrFromInt(@as(usize, @intCast(cpu)));
+     const r = reg(cp) orelse return 0;
+-    return @intFromBool(validate(cp, r, @ptrFromInt(@as(usize, @intCast(ent)))));
++    return @intFromBool(validate(cp, r, &r.tab[@intCast(ei)]));
+ }
+ fn hFind(_: u64, cpu: u64, pc: u64, _: u64) callconv(.c) u64 {
+     const cp: *Cpu = @ptrFromInt(@as(usize, @intCast(cpu)));
+@@ -812,7 +828,8 @@ const l_grp: u32 = l_a0 + 4;
+ const n_grp = 24;
+ const n_extra = 4 + n_grp;
+ 
+-const gen_off = jc.priv_off + @offsetOf(@FieldType(Cpu, "priv"), "chain_gen");
++const gen_off = jc.priv_off + @offsetOf(@FieldType(Cpu, "priv"), "chain_gen_cmp");
++const shared_gen_off = jc.priv_off + @offsetOf(@FieldType(Cpu, "priv"), "shared_gen_cmp");
+ const aot_off = jc.priv_off + @offsetOf(@FieldType(Cpu, "priv"), "a64") + @offsetOf(state.Priv, "aot");
+ const fk_off = aot_off + @offsetOf(state.Aot, "fk");
+ const hb_off = aot_off + @offsetOf(state.Aot, "hb");
+@@ -1632,7 +1649,7 @@ pub const Tr = struct {
+     /// The TLB lookup: push the host address of l_va's `size` bytes, 0 if the
+     /// helper finds none.
+     fn lookupVa(t: *Tr, e: *Emit, tlb_off: u64, size: u64, write: bool, out: ?[2]u64) void {
+-        e.get(jc.l_cpu);
++        e.get(cm.l_region + 2);
+         e.get(cm.l_va);
+         e.k64(8);
+         e.op(W.i64_shr_u);
+@@ -1753,7 +1770,7 @@ pub const Tr = struct {
+                 e.x.alu.synced = false;
+             };
+         }
+-        e.x.alu.dead = if (t.flag(F.exact_flags)) 0 else t.deadFlags(x, fl);
++        e.x.alu.dead = t.deadFlags(x, fl);
+         e.x.alu.last = 0;
+         e.x.alu.head_dead = false;
+         if (x.n > 0 and !t.flag(F.no_budget)) {
+@@ -1872,25 +1889,36 @@ pub const Tr = struct {
+         e.get(jc.l_jl);
+     }
+ 
+-    /// Callee i may be entered, else leave towards it. Its registry entry is link[i] (env.link).
++    /// Callee i may be entered, else leave towards it. link[i] packs low32=gen, high32=ei (env.link).
+     fn guard(t: *Tr, e: *Emit, i: u32) void {
+         if (t.flag(F.no_guard)) return;
+         const f = &t.rt.funcs[i];
++        const shared_callee = f.entry >= 0x1_8000_0000 and f.entry < 0x2_8000_0000;
+         e.ops(&.{ W.global_get, 1 }); // link
+         e.addr();
+-        e.mem(W.i64_load, 3, 8 * @as(u64, i));
+-        e.tee(l_a0);
+-        e.addr();
+-        e.mem(W.i32_load, 2, @offsetOf(Ent, "gen"));
++        e.mem(W.i32_load, 2, 8 * @as(u64, i)); // low32 = gen (L2-hot, no r.tab pointer chase!)
++        if (shared_callee) e.tee(cm.l_w);
+         e.get(jc.l_cpu);
+         e.addr();
+-        e.mem(W.i32_load, 2, gen_off);
++        e.mem(W.i32_load, 2, if (shared_callee) shared_gen_off else gen_off);
+         e.op(W.i32_ne);
+         t.hintIf(e, false);
+         e.open(W.@"if", W.void_t);
++        if (shared_callee) {
++            // Slow fallback: also accept chain_gen_cmp when shared_root==0 or callee lies past shared_clean_end.
++            e.get(cm.l_w);
++            e.get(jc.l_cpu);
++            e.addr();
++            e.mem(W.i32_load, 2, gen_off);
++            e.op(W.i32_ne);
++            t.hintIf(e, false);
++            e.open(W.@"if", W.void_t);
++        }
+         e.get(jc.l_x);
+         e.get(jc.l_cpu);
+-        e.get(l_a0);
++        e.ops(&.{ W.global_get, 1 });
++        e.addr();
++        e.mem(W.i64_load32_u, 2, 8 * @as(u64, i) + 4); // high32 = ei
+         e.k64(0);
+         e.callTable(@intFromPtr(&hValidate));
+         e.op(W.i64_eqz);
+@@ -1899,6 +1927,7 @@ pub const Tr = struct {
+         e.get(jc.l_jl);
+         e.op(W.@"return");
+         e.close();
++        if (shared_callee) e.close();
+         e.close();
+     }
+ 
+@@ -1923,10 +1952,17 @@ pub const Tr = struct {
+         e.get(cm.l_e);
+         e.addr();
+         e.mem(W.i32_load, 2, @offsetOf(Ent, "gen"));
++        e.tee(cm.l_w);
++        e.get(jc.l_cpu);
++        e.addr();
++        e.mem(W.i32_load, 2, shared_gen_off);
++        e.op(W.i32_eq);
++        e.get(cm.l_w);
+         e.get(jc.l_cpu);
+         e.addr();
+         e.mem(W.i32_load, 2, gen_off);
+         e.op(W.i32_eq);
++        e.op(W.i32_or);
+         e.op(W.i32_and);
+         t.hintIf(e, true);
+         e.open(W.@"if", W.i64_t);
+@@ -1954,7 +1990,7 @@ pub const Tr = struct {
+         e.uleb(1);
+     }
+ 
+-    fn afterCall(t: *Tr, e: *Emit, bi: u32, ra: u64) !void {
++    fn afterCall(t: *Tr, e: *Emit, bi: u32, ra: u64, kept: Regs) !void {
+         const x = &t.blocks.items[bi];
+         const r = x.s[0];
+         e.set(jc.l_jl);
+@@ -1974,8 +2010,12 @@ pub const Tr = struct {
+         alu.exactNow(e);
+         t.valid = t.blocks.items[r].lin;
+         t.dirty = .{};
+-        t.loadAll(e, t.blocks.items[r].lin);
+-        t.rt.st[1] += t.blocks.items[r].lin.count();
++        var preserve = kept;
++        preserve.x &= ~@as(u32, 1 << 30);
++        preserve.flags = false;
++        const reload = t.blocks.items[r].lin.minus(preserve);
++        t.loadAll(e, reload);
++        t.rt.st[1] += reload.count();
+         try t.edge(e, bi, r, true);
+     }
+ 
+@@ -2022,10 +2062,11 @@ pub const Tr = struct {
+                 switch (x.term) {
+                     .call => {
+                         const i = t.isEntry(x.tpc).?;
++                        const kept = t.valid.minus(t.rt.funcs[i].writes);
+                         t.guard(e, i);
+                         t.pushArgs(e);
+                         e.call(i);
+-                        try t.afterCall(e, bi, ra);
++                        try t.afterCall(e, bi, ra, kept);
+                     },
+                     .call_unknown => { // a function of another module, if one is installed: through the registry
+                         e.kpc(x.tpc);
+@@ -2035,7 +2076,7 @@ pub const Tr = struct {
+                         t.pushArgs(e);
+                         e.get(l_a0);
+                         callSlot(e, false);
+-                        try t.afterCall(e, bi, ra);
++                        try t.afterCall(e, bi, ra, .{});
+                     },
+                     else => {
+                         e.get(l_res);
+@@ -2045,7 +2086,7 @@ pub const Tr = struct {
+                         t.pushArgs(e);
+                         e.get(l_a0);
+                         callSlot(e, false);
+-                        try t.afterCall(e, bi, ra);
++                        try t.afterCall(e, bi, ra, .{});
+                     },
+                 }
+             },
+@@ -2320,6 +2361,11 @@ pub const Tr = struct {
+             e.get(jc.l_jl);
+             e.op(W.@"return");
+             e.close();
++            // Active TLB bank pointer (constant across the whole kw_run call).
++            e.get(jc.l_cpu);
++            e.addr();
++            e.mem(W.i64_load, 3, jc.cur_tlb_off);
++            e.set(cm.l_region + 2);
+             for (0..t.nclass) |_| e.open(W.block, W.void_t);
+             // budget and depth
+             if (!t.flag(F.no_budget)) {
+@@ -2450,6 +2496,73 @@ pub fn translate(cpu: *Cpu, in: Input, a: std.mem.Allocator, scratch: []u8, out:
+     t.e.aot = &t.hooks;
+     var fh: std.ArrayList(FnHints) = .empty;
+     const e = &t.e;
++    // Pre-pass: compute conservative may-write register sets per function so direct calls skip dead reloads in afterCall.
++    const all_regs: Regs = .{ .x = 0xffff_ffff, .v = 0xffff_ffff, .flags = true };
++    var call_edges: std.ArrayList([2]u32) = .empty;
++    for (0..n) |i| {
++        var fb = std.heap.FixedBufferAllocator.init(scratch);
++        t.t = fb.allocator();
++        t.blocks = .empty;
++        t.ops = .empty;
++        t.grps = .empty;
++        t.tables = .empty;
++        t.map = .empty;
++        const good = try t.build(funcs[i].entry);
++        if (!good) {
++            funcs[i].writes = all_regs;
++            continue;
++        }
++        var w: Regs = .{};
++        var clobber = false;
++        for (t.blocks.items) |*bx| {
++            for (t.ops.items[bx.op0..][0..bx.body]) |o| {
++                const ef = t.eff(o);
++                if (ef.truth) {
++                    clobber = true;
++                    break;
++                }
++                w.add(ef.writes);
++            }
++            if (clobber) break;
++            switch (bx.term) {
++                .call => {
++                    w.x |= @as(u32, 1) << 30;
++                    if (t.isEntry(bx.tpc)) |ci| try call_edges.append(a, .{ @intCast(i), ci }) else clobber = true;
++                },
++                .tail => {
++                    if (t.isEntry(bx.tpc)) |ci| try call_edges.append(a, .{ @intCast(i), ci }) else clobber = true;
++                },
++                .call_unknown, .call_ind => clobber = true,
++                .br_ind => if (bx.sw.len == 0) {
++                    clobber = true;
++                },
++                .fall, .jump, .cond, .ret, .exit => {},
++            }
++            if (clobber) break;
++        }
++        funcs[i].writes = if (clobber) all_regs else w;
++    }
++    var iter: usize = 0;
++    var changed = true;
++    while (changed and iter < 16) : (iter += 1) {
++        changed = false;
++        for (call_edges.items) |ed| {
++            const dst = &funcs[ed[0]].writes;
++            const src = funcs[ed[1]].writes;
++            const nx = dst.x | src.x;
++            const nv = dst.v | src.v;
++            const nf_ = dst.flags or src.flags;
++            if (nx != dst.x or nv != dst.v or nf_ != dst.flags) {
++                dst.x = nx;
++                dst.v = nv;
++                dst.flags = nf_;
++                changed = true;
++            }
++        }
++    }
++    if (changed) for (funcs) |*ff| {
++        ff.writes = all_regs;
++    };
+     for (0..n) |i| {
+         var fb = std.heap.FixedBufferAllocator.init(scratch);
+         t.t = fb.allocator();
+@@ -2602,7 +2715,7 @@ pub fn reuse(cpu: *Cpu, rp: u64) void {
+     q.tab = @intFromPtr(r.tab);
+     q.mask16 = (r.cap - 1) << 4;
+     q.enter = @intFromPtr(&enterStub);
+-    for (r.tab[0..r.cap]) |*e| e.gen = @truncate(cpu.priv.chain_gen -% 1);
++    for (r.tab[0..r.cap]) |*e| e.gen = 0;
+     // the CPU's epoch starts again from 0 (kw_cpu_init): a memo of the earlier pass must not match it
+     for (r.funcs[0..r.nf]) |*f| f.sig = 0;
+ }
+diff --git a/src/a64/run.zig b/src/a64/run.zig
+index 4d3981e..d78cadd 100644
+--- a/src/a64/run.zig
++++ b/src/a64/run.zig
+@@ -129,10 +129,15 @@ pub fn exportAbi() void {
+     @export(&kw_cpu_init, .{ .name = "kw_cpu_init" });
+     @export(&kw_run, .{ .name = "kw_run" });
+     @export(&kw_set_pgd, .{ .name = "kw_set_pgd" });
++    @export(&kw_set_pgd_gen, .{ .name = "kw_set_pgd_gen" });
++    @export(&kw_bank_gen, .{ .name = "kw_bank_gen" });
++    @export(&kw_set_shared_region, .{ .name = "kw_set_shared_region" });
+     @export(&kw_flush_tlb_all, .{ .name = "kw_flush_tlb_all" });
+     @export(&kw_flush_tlb_range, .{ .name = "kw_flush_tlb_range" });
++    @export(&kw_flush_tlb_range_gen, .{ .name = "kw_flush_tlb_range_gen" });
+     @export(&kw_clear_reservation, .{ .name = "kw_clear_reservation" });
+     @export(&kw_code_changed, .{ .name = "kw_code_changed" });
++    @export(&kw_shared_code_changed, .{ .name = "kw_shared_code_changed" });
+     @export(&kw_abi_version, .{ .name = "kw_abi_version" });
+     @export(&kw_isa_supported, .{ .name = "kw_isa_supported" });
+     @export(&kw_set_isa, .{ .name = "kw_set_isa" });
+@@ -203,17 +208,32 @@ fn kw_run(cpu: *Cpu, regs: *Regs) callconv(.c) u32 {
+ fn kw_set_pgd(cpu: *Cpu, pgd: u64) callconv(.c) void {
+     kwemu.setPgd(cpu, pgd);
+ }
++fn kw_set_pgd_gen(cpu: *Cpu, pgd: u64, gen: u64) callconv(.c) void {
++    kwemu.setPgdGen(cpu, pgd, gen);
++}
++fn kw_bank_gen(cpu: *const Cpu, pgd: u64) callconv(.c) u64 {
++    return kwemu.bankGen(cpu, pgd);
++}
++fn kw_set_shared_region(cpu: *Cpu, start: u64, end: u64, root: u64) callconv(.c) void {
++    kwemu.setSharedRegion(cpu, start, end, root);
++}
+ fn kw_flush_tlb_all(cpu: *Cpu) callconv(.c) void {
+     cpu.flushAll();
+ }
+ fn kw_flush_tlb_range(cpu: *Cpu, start: u64, end: u64) callconv(.c) void {
+     cpu.flushRange(start, end);
+ }
++fn kw_flush_tlb_range_gen(cpu: *Cpu, start: u64, end: u64, gen: u64) callconv(.c) void {
++    cpu.flushRangeGen(start, end, gen);
++}
+ /// The kernel changed something executable that no kw_flush_tlb_* of a CPU tells it about (kw_emu.h): any CPU may
+ /// call it, on no kw_cpu.
+ fn kw_code_changed() callconv(.c) void {
+     tier.bumpValidEpoch();
+ }
++fn kw_shared_code_changed() callconv(.c) void {
++    tier.bumpSharedEpoch();
++}
+ fn kw_clear_reservation(cpu: *Cpu) callconv(.c) void {
+     kwemu.clearReservation(cpu);
+ }
+diff --git a/src/a64/tier.zig b/src/a64/tier.zig
+index bfab4e2..78e9561 100644
+--- a/src/a64/tier.zig
++++ b/src/a64/tier.zig
+@@ -206,10 +206,14 @@ inline fn epochNow() u64 {
+ /// starts later does not reset it (a data segment is written again by each instantiation: only zero-filled statics may
+ /// be shared state).
+ var valid_epoch: extern struct { v: u64 align(128) = 0, pad: [120]u8 = @splat(0) } = .{};
++var shared_valid_epoch: extern struct { v: u64 align(128) = 0, pad: [120]u8 = @splat(0) } = .{};
+ 
+ pub inline fn validEpochNow() u64 {
+     return @as(*const volatile u64, &valid_epoch.v).*;
+ }
++pub inline fn sharedEpochNow() u64 {
++    return @as(*const volatile u64, &shared_valid_epoch.v).*;
++}
+ 
+ /// Something executable changed in a way this CPU's own flushes and stores do not tell the others. Call it AFTER the
+ /// change is made (the page table written, the bytes stored): a CPU that reads the new value then also sees the change.
+@@ -225,6 +229,14 @@ pub fn bumpValidEpoch() void {
+         valid_epoch.v +%= 1;
+     }
+ }
++pub fn bumpSharedEpoch() void {
++    bumpValidEpoch();
++    if (multi_cpu) {
++        _ = @atomicRmw(u64, &shared_valid_epoch.v, .Add, 1, .seq_cst);
++    } else {
++        shared_valid_epoch.v +%= 1;
++    }
++}
+ 
+ /// Called by kw_cpu_init and kw_host_reset: this CPU has seen every change
+ /// so far; compiled code finds the epoch through a64.epoch_ptr.
+@@ -263,7 +275,7 @@ var catchup_fence: u64 = 0;
+ 
+ /// IC IVAU of `va` (branch.icIvau, the reference and `generic` ops alike).
+ pub fn icIvau(cpu: *Cpu, va: u64) void {
+-    bumpValidEpoch(); // first: a CPU that sees the bump below sees this one too
++    bumpSharedEpoch(); // first: a CPU that sees the bump below sees this one too
+     if (multi_cpu) {
+         const old = @atomicRmw(u64, &code_epoch.v, .Add, 1, .seq_cst);
+         // This CPU is current if it was before: it invalidates here.
+@@ -336,6 +348,14 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
+         cpu.icount +%= start - left;
+     }
+     _ = epochCheck(cpu); // an exception return: a context synchronisation
++    if (cpu.priv.shared_root != 0) {
++        const sgep = sharedEpochNow();
++        if (cpu.priv.shared_gep != sgep) {
++            kwemu.prof(cpu, kwemu.Prof.ss_epoch, 1);
++            cpu.sharedStale();
++            cpu.priv.shared_gep = sgep;
++        }
++    }
+     const irq = cpu.irq_pending;
+     if (irq) |p| if (p.* != 0) return stopEvent(cpu, .interrupt, .entry, 0);
+     const x: [*]u64 = @ptrCast(&regs.x);
+diff --git a/src/a64/tier_tests.zig b/src/a64/tier_tests.zig
+index 09c0bda..d8e695e 100644
+--- a/src/a64/tier_tests.zig
++++ b/src/a64/tier_tests.zig
+@@ -1559,3 +1559,265 @@ test "a64 jit aot epoch: marks dropped by a cache reset are set again, so a gues
+     try epochRun(&m, ep_code);
+     try t.expectEqual(@as(u64, 2), m.regs.x[0]);
+ }
++
++test "a64 tier banked tlb: setPgdGen isolates address spaces, preserves warm banks, and invalidates on gen bump, nested flush, SMC, and LRU eviction" {
++    var m = try Machine.init(t.allocator);
++    defer m.deinit();
++
++    const data_va0: u64 = 0x30000;
++    const code_va0: u64 = 0x40000;
++    const shared_va: u64 = 0x50000;
++
++    // Two distinct address spaces (root_a, root_b) mapping the SAME VAs to DIFFERENT physical pages,
++    // plus one shared executable/writable page mapped at shared_va in both.
++    const root_a = m.root;
++    const root_b = m.frame();
++    const pa_data_a = m.frame();
++    const pa_data_b = m.frame();
++    const pa_code_a = m.frame();
++    const pa_code_b = m.frame();
++    const pa_shared = m.frame();
++
++    std.mem.writeInt(u64, m.bytes(pa_data_a)[0..8], 0x1111_2222_3333_4444, .little);
++    std.mem.writeInt(u64, m.bytes(pa_data_b)[0..8], 0xaaaa_bbbb_cccc_dddd, .little);
++
++    // Code at code_va0: load [x1] -> x0, add imm (1 in A, 2 in B), svc
++    const prog_a = [_]u32{ 0xf940_0020, A.addi(0, 0, 1), A.svc }; // ldr x0, [x1]; add x0, x0, #1; svc
++    const prog_b = [_]u32{ 0xf940_0020, A.addi(0, 0, 2), A.svc }; // ldr x0, [x1]; add x0, x0, #2; svc
++    @memcpy(m.bytes(pa_code_a)[0 .. prog_a.len * 4], std.mem.sliceAsBytes(&prog_a));
++    @memcpy(m.bytes(pa_code_b)[0 .. prog_b.len * 4], std.mem.sliceAsBytes(&prog_b));
++
++    // Shared code at shared_va: mov x0, #10; svc
++    const prog_sh1 = [_]u32{ A.movz(0, 10, 0), A.svc };
++    @memcpy(m.bytes(pa_shared)[0 .. prog_sh1.len * 4], std.mem.sliceAsBytes(&prog_sh1));
++
++    m.root = root_a;
++    m.setPte(data_va0, pa_data_a, R | W);
++    m.setPte(code_va0, pa_code_a, R | X);
++    m.setPte(shared_va, pa_shared, R | W | X);
++
++    m.root = root_b;
++    m.setPte(data_va0, pa_data_b, R | W);
++    m.setPte(code_va0, pa_code_b, R | X);
++    m.setPte(shared_va, pa_shared, R | W | X);
++
++    var gen_a: u64 = 100;
++    var gen_b: u64 = 200;
++
++    // 1. Alternate A and B repeatedly with setPgdGen: each must see its own data + code.
++    for (0..6) |round| {
++        const is_b = (round & 1) != 0;
++        kwemu.setPgdGen(m.cpu, if (is_b) root_b else root_a, if (is_b) gen_b else gen_a);
++        m.regs.x[1] = data_va0;
++        m.regs.pc = code_va0;
++        m.cpu.budget = 100;
++        try t.expectEqual(@as(u32, mach.EV_SYSCALL), tier.run(m.cpu, &m.regs));
++        try t.expectEqual(if (is_b) @as(u64, 0xaaaa_bbbb_cccc_dddf) else @as(u64, 0x1111_2222_3333_4445), m.regs.x[0]);
++    }
++
++    // 2. While B is active, remap A's data_va0 to a new physical page and bump gen_a (no IPI/flush on A!).
++    const pa_data_a2 = m.frame();
++    std.mem.writeInt(u64, m.bytes(pa_data_a2)[0..8], 0x5555_6666_7777_8888, .little);
++    m.root = root_a;
++    m.setPte(data_va0, pa_data_a2, R | W);
++    gen_a += 1;
++    // Switching back to A with new gen_a must miss the stale bank and see pa_data_a2!
++    kwemu.setPgdGen(m.cpu, root_a, gen_a);
++    m.regs.x[1] = data_va0;
++    m.regs.pc = code_va0;
++    m.cpu.budget = 100;
++    try t.expectEqual(@as(u32, mach.EV_SYSCALL), tier.run(m.cpu, &m.regs));
++    try t.expectEqual(@as(u64, 0x5555_6666_7777_8889), m.regs.x[0]);
++
++    // 3. Reusing the exact same root_a physical address with a fresh gen (pmap_destroy + recreate) must not see stale entries.
++    const pa_data_a3 = m.frame();
++    std.mem.writeInt(u64, m.bytes(pa_data_a3)[0..8], 0x9999_0000_1111_2222, .little);
++    m.root = root_a;
++    m.setPte(data_va0, pa_data_a3, R | W);
++    gen_a = 9999;
++    kwemu.setPgdGen(m.cpu, root_a, gen_a);
++    m.regs.x[1] = data_va0;
++    m.regs.pc = code_va0;
++    m.cpu.budget = 100;
++    try t.expectEqual(@as(u32, mach.EV_SYSCALL), tier.run(m.cpu, &m.regs));
++    try t.expectEqual(@as(u64, 0x9999_0000_1111_2223), m.regs.x[0]);
++
++    // 4. Nested/global range flush (gen == 0) while B is active must invalidate shared_va in BOTH A and B banks.
++    kwemu.setPgdGen(m.cpu, root_a, gen_a);
++    m.regs.pc = shared_va;
++    m.cpu.budget = 100;
++    try t.expectEqual(@as(u32, mach.EV_SYSCALL), tier.run(m.cpu, &m.regs));
++    try t.expectEqual(@as(u64, 10), m.regs.x[0]);
++
++    kwemu.setPgdGen(m.cpu, root_b, gen_b);
++    const pa_shared2 = m.frame();
++    const prog_sh2 = [_]u32{ A.movz(0, 20, 0), A.svc };
++    @memcpy(m.bytes(pa_shared2)[0 .. prog_sh2.len * 4], std.mem.sliceAsBytes(&prog_sh2));
++    m.root = root_a;
++    m.setPte(shared_va, pa_shared2, R | W | X);
++    m.root = root_b;
++    m.setPte(shared_va, pa_shared2, R | W | X);
++    m.cpu.flushRange(shared_va, shared_va + 4096); // gen == 0: flushes all live banks
++    // Return to A with UNCHANGED gen_a: A must see prog_sh2 (20), NOT stale prog_sh1 (10)!
++    kwemu.setPgdGen(m.cpu, root_a, gen_a);
++    m.regs.pc = shared_va;
++    m.cpu.budget = 100;
++    try t.expectEqual(@as(u32, mach.EV_SYSCALL), tier.run(m.cpu, &m.regs));
++    try t.expectEqual(@as(u64, 20), m.regs.x[0]);
++
++    // 5. Cross-bank self-modifying code: B stores into shared_va (same physical page pa_shared2), A must see the new code!
++    kwemu.setPgdGen(m.cpu, root_b, gen_b);
++    const writer_va: u64 = 0x60000;
++    const pa_writer = m.frame();
++    const new_insn = A.movz(0, 33, 0);
++    const prog_w = [_]u32{
++        A.movz(1, @truncate(new_insn & 0xffff), 0),
++        A.movk(1, @truncate(new_insn >> 16), 1),
++        A.strw(1, 2, 0), // str w1, [x2]
++        A.svc,
++    };
++    @memcpy(m.bytes(pa_writer)[0 .. prog_w.len * 4], std.mem.sliceAsBytes(&prog_w));
++    m.root = root_b;
++    m.setPte(writer_va, pa_writer, R | X);
++    gen_b += 1;
++    kwemu.setPgdGen(m.cpu, root_b, gen_b);
++    m.regs.x[2] = shared_va;
++    m.regs.pc = writer_va;
++    m.cpu.budget = 100;
++    try t.expectEqual(@as(u32, mach.EV_SYSCALL), tier.run(m.cpu, &m.regs));
++    // Return to A with UNCHANGED gen_a: codeStore in B must have retired A's tlb_x gen for pa_shared2!
++    kwemu.setPgdGen(m.cpu, root_a, gen_a);
++    m.regs.pc = shared_va;
++    m.cpu.budget = 100;
++    try t.expectEqual(@as(u32, mach.EV_SYSCALL), tier.run(m.cpu, &m.regs));
++    try t.expectEqual(@as(u64, 33), m.regs.x[0]);
++
++    // 6. Bank LRU overflow (> nbanks + 4 distinct PGDs) must evict cleanly and preserve isolation.
++    var roots: [kwemu.nbanks + 4]u64 = undefined;
++    for (0..roots.len) |i| {
++        roots[i] = m.frame();
++        const dp = m.frame();
++        std.mem.writeInt(u64, m.bytes(dp)[0..8], 0x1000 + i, .little);
++        m.root = roots[i];
++        m.setPte(data_va0, dp, R | W);
++        m.setPte(code_va0, pa_code_a, R | X);
++    }
++    for (0..roots.len) |i| {
++        kwemu.setPgdGen(m.cpu, roots[i], 5000 + i);
++        m.regs.x[1] = data_va0;
++        m.regs.pc = code_va0;
++        m.cpu.budget = 100;
++        try t.expectEqual(@as(u32, mach.EV_SYSCALL), tier.run(m.cpu, &m.regs));
++        try t.expectEqual(@as(u64, 0x1001 + i), m.regs.x[0]);
++    }
++    for (0..roots.len) |i| {
++        kwemu.setPgdGen(m.cpu, roots[i], 5000 + i);
++        m.regs.x[1] = data_va0;
++        m.regs.pc = code_va0;
++        m.cpu.budget = 100;
++        try t.expectEqual(@as(u32, mach.EV_SYSCALL), tier.run(m.cpu, &m.regs));
++        try t.expectEqual(@as(u64, 0x1001 + i), m.regs.x[0]);
++    }
++}
++
++test "a64 jit aot shared_gen: shared-region AOT entries survive context switches and invalidate on unmap, root change, and validEpoch bump" {
++    const aot = @import("jit/aot.zig");
++    if (!jc.enabled or !@import("kwemu_options").aot) return error.SkipZigTest;
++    var m = try Machine.init(t.allocator);
++    defer m.deinit();
++    const area = try t.allocator.alignedAlloc(u8, .@"16", 4 << 20);
++    defer t.allocator.free(area);
++    try t.expect(aot.setArea(m.cpu, @intFromPtr(area.ptr), area.len));
++
++    const sh_base: u64 = 0x1_8000_0000;
++    const sh_end: u64 = 0x1_9000_0000;
++    const sh_fn1: u64 = sh_base + 0x1000;
++    const sh_fn2: u64 = sh_base + 0x1100;
++    const pa_sh = m.frame();
++    const pa_sh_alt = m.frame();
++
++    // fn1: bl fn2; add x0, x0, #1; svc
++    // fn2: mov x0, #40; ret
++    const fn1_words = [_]u32{ 0x9400_0040, A.addi(0, 0, 1), A.svc }; // bl +0x100 -> sh_fn2
++    const fn2_words = [_]u32{ A.movz(0, 40, 0), 0xd65f_03c0 }; // mov x0, #40; ret
++    const fn2_alt = [_]u32{ A.movz(0, 90, 0), 0xd65f_03c0 };
++    @memcpy(m.bytes(pa_sh)[0 .. fn1_words.len * 4], std.mem.sliceAsBytes(&fn1_words));
++    @memcpy(m.bytes(pa_sh)[0x100 .. 0x100 + fn2_words.len * 4], std.mem.sliceAsBytes(&fn2_words));
++    @memcpy(m.bytes(pa_sh_alt)[0 .. fn1_words.len * 4], std.mem.sliceAsBytes(&fn1_words));
++    @memcpy(m.bytes(pa_sh_alt)[0x100 .. 0x100 + fn2_alt.len * 4], std.mem.sliceAsBytes(&fn2_alt));
++
++    const root_a = m.root;
++    const root_b = m.frame();
++    const root_c = m.frame();
++    m.root = root_a;
++    m.setPte(sh_fn1, pa_sh, R | X);
++    m.root = root_b;
++    m.setPte(sh_fn1, pa_sh, R | X);
++    m.root = root_c;
++    m.setPte(sh_fn1, pa_sh_alt, R | X);
++
++    const shared_root_id: u64 = 0xdead_beef;
++    kwemu.setSharedRegion(m.cpu, sh_base, sh_end, shared_root_id);
++    kwemu.setPgdGen(m.cpu, root_a, 10);
++
++    // Build and install AOT module with fn1 & fn2.
++    const work = try t.allocator.alloc(u8, 8 << 20);
++    defer t.allocator.free(work);
++    const out = try t.allocator.alloc(u8, 2 << 20);
++    defer t.allocator.free(out);
++    const in: aot.Input = .{
++        .entries = &.{ sh_fn1, sh_fn2 },
++        .edges = &.{},
++        .exec = &.{ .{ sh_fn1, fn1_words.len }, .{ sh_fn2, fn2_words.len } },
++        .flags = aot.F.exact_flags | aot.F.group,
++        .base = 1,
++    };
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const len = try aot.install(m.cpu, in, arena.allocator(), work, out);
++    try t.expect(len > 0);
++
++    // 1. Run in A: validates fn1 and fn2 once (n_validate == 2).
++    m.regs.pc = sh_fn1;
++    m.cpu.budget = 100;
++    try t.expectEqual(@as(u32, mach.EV_SYSCALL), tier.run(m.cpu, &m.regs));
++    try t.expectEqual(@as(u64, 41), m.regs.x[0]);
++    const v1 = m.cpu.priv.a64.aot.n_validate;
++    try t.expectEqual(@as(u64, 2), v1);
++
++    // 2. Alternate A and B 10 times with same shared_root_id: ZERO additional validations!
++    for (0..10) |r| {
++        const is_b = (r & 1) == 0;
++        kwemu.setSharedRegion(m.cpu, sh_base, sh_end, shared_root_id);
++        kwemu.setPgdGen(m.cpu, if (is_b) root_b else root_a, if (is_b) 20 else 10);
++        m.regs.pc = sh_fn1;
++        m.cpu.budget = 100;
++        try t.expectEqual(@as(u32, mach.EV_SYSCALL), tier.run(m.cpu, &m.regs));
++        try t.expectEqual(@as(u64, 41), m.regs.x[0]);
++    }
++    try t.expectEqual(v1, m.cpu.priv.a64.aot.n_validate);
++
++    // 3. Switch to C with shared_root == 0 (private override at sh_fn1): must NOT run stale AOT for fn2 (must see 91)!
++    kwemu.setSharedRegion(m.cpu, 0, 0, 0);
++    kwemu.setPgdGen(m.cpu, root_c, 30);
++    m.regs.pc = sh_fn1;
++    m.cpu.budget = 100;
++    try t.expectEqual(@as(u32, mach.EV_SYSCALL), tier.run(m.cpu, &m.regs));
++    try t.expectEqual(@as(u64, 91), m.regs.x[0]);
++
++    // 4. Switch back to A (still ZERO extra shared validations after C!), then bump sharedEpoch and change pa_sh's fn2 to 77: must see 78!
++    kwemu.setSharedRegion(m.cpu, sh_base, sh_end, shared_root_id);
++    kwemu.setPgdGen(m.cpu, root_a, 10);
++    m.regs.pc = sh_fn1;
++    m.cpu.budget = 100;
++    try t.expectEqual(@as(u32, mach.EV_SYSCALL), tier.run(m.cpu, &m.regs));
++    try t.expectEqual(@as(u64, 41), m.regs.x[0]);
++
++    const fn2_77 = [_]u32{ A.movz(0, 77, 0), 0xd65f_03c0 };
++    @memcpy(m.bytes(pa_sh)[0x100 .. 0x100 + fn2_77.len * 4], std.mem.sliceAsBytes(&fn2_77));
++    tier.bumpSharedEpoch();
++    m.regs.pc = sh_fn1;
++    m.cpu.budget = 100;
++    try t.expectEqual(@as(u32, mach.EV_SYSCALL), tier.run(m.cpu, &m.regs));
++    try t.expectEqual(@as(u64, 78), m.regs.x[0]);
++}
+diff --git a/src/emu/harness.zig b/src/emu/harness.zig
+index 3c4f968..19a79ed 100644
+--- a/src/emu/harness.zig
++++ b/src/emu/harness.zig
+@@ -49,7 +49,7 @@ extern fn kw_debug_run_ref(cpu: *kw.struct_kw_cpu, regs: *kw.struct_kw_regs) u32
+ const kw_options = @import("kwemu_options");
+ /// -Dkwemu-stats only: kwemu.Stats (11 counters, then executed ops per
+ /// kind; more after them that the harness does not read).
+-extern fn kw_debug_stats(cpu: *kw.struct_kw_cpu, out: *[11 + 192 + 2 + 192 + 40 + 64 + 3 * 256]u64) void;
++extern fn kw_debug_stats(cpu: *kw.struct_kw_cpu, out: *[11 + 192 + 2 + 192 + 40 + 64 + 3 * 256 + 16]u64) void;
+ 
+ /// Most argv + envp strings `load` takes.
+ pub const max_args = 1024;
+@@ -598,7 +598,7 @@ pub const Machine = struct {
+     /// -Dkwemu-stats: kwemu's counters and the 40 most executed op kinds
+     /// (indexes of src/a64/ops.zig's H).
+     fn printKwStats(m: *Machine) void {
+-        var st: [11 + 192 + 2 + 192 + 40 + 64 + 3 * 256]u64 = undefined;
++        var st: [11 + 192 + 2 + 192 + 40 + 64 + 3 * 256 + 16]u64 = undefined;
+         kw_debug_stats(m.cpu, &st);
+         m.print("[kwemu-stats] lookups_slow={d} revalidated={d} decoded={d} resets={d} blocks={d} block_insns={d} single_steps={d} walks r/w/x={d}/{d}/{d} generic={d}\n", .{
+             st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7], st[8], st[9], st[10],
+diff --git a/src/emu/jitcore.zig b/src/emu/jitcore.zig
+index 335f567..1d33e21 100644
+--- a/src/emu/jitcore.zig
++++ b/src/emu/jitcore.zig
+@@ -991,16 +991,17 @@ pub const l_irq = 2;
+ pub const l_jl = 3;
+ 
+ pub const priv_off = @offsetOf(Cpu, "priv");
+-pub const tlb_r_off = priv_off + @offsetOf(@FieldType(Cpu, "priv"), "tlb_r");
+-pub const tlb_w_off = priv_off + @offsetOf(@FieldType(Cpu, "priv"), "tlb_w");
++pub const cur_tlb_off = priv_off + @offsetOf(@FieldType(Cpu, "priv"), "cur_tlb");
++pub const tlb_r_off = @offsetOf(kwemu.TlbBank, "tlb_r");
++pub const tlb_w_off = @offsetOf(kwemu.TlbBank, "tlb_w");
+ /// Data-TLB index mask applied to va >> 8: (entries - 1) * 16-byte entries.
+-pub const dtlb_mask: u64 = (@typeInfo(@FieldType(@FieldType(Cpu, "priv"), "tlb_r")).array.len - 1) << 4;
++pub const dtlb_mask: u64 = (@typeInfo(@FieldType(kwemu.TlbBank, "tlb_r")).array.len - 1) << 4;
+ 
+ const blocks_off = priv_off + @offsetOf(@FieldType(Cpu, "priv"), "blocks");
+-const tlb_x_off = priv_off + @offsetOf(@FieldType(Cpu, "priv"), "tlb_x");
+-const XTlb = @typeInfo(@FieldType(@FieldType(Cpu, "priv"), "tlb_x")).array.child;
++const tlb_x_off = @offsetOf(kwemu.TlbBank, "tlb_x");
++const XTlb = @typeInfo(@FieldType(kwemu.TlbBank, "tlb_x")).array.child;
+ /// Exec-TLB sets (2 ways each).
+-const xtlb_sets = @typeInfo(@FieldType(@FieldType(Cpu, "priv"), "tlb_x")).array.len / 2;
++const xtlb_sets = @typeInfo(@FieldType(kwemu.TlbBank, "tlb_x")).array.len / 2;
+ pub const jit_off = priv_off + @offsetOf(@FieldType(Cpu, "priv"), "jit");
+ const jst_off = @offsetOf(Block, "jx") + @offsetOf(BlockState, "st");
+ 
+@@ -1435,10 +1436,10 @@ pub fn Jit(comptime I: type) type {
+             /// address in local `I.l_va`: leaves the host address on the stack
+             /// (as a memory operand), or hands op k (at pc) back on a miss
+             /// (same test as Cpu.load/storeChk: tag == vpn of the last byte).
+-            /// `tlb_off`: tlb_r_off or tlb_w_off.
++            /// `tlb_off`: tlb_r_off or tlb_w_off (offset inside TlbBank, base in local I.l_region + 2).
+             pub fn tlbCheck(e: *Emit, k: usize, pc: u64, tlb_off: u64, size: u64) void {
+                 if (e.aot) |a| return a.tlbCheck(a.ctx, e, k, pc, tlb_off, size);
+-                e.get(l_cpu);
++                e.get(I.l_region + 2);
+                 e.get(I.l_va);
+                 e.k64(8);
+                 e.op(W.i64_shr_u);
+@@ -2170,6 +2171,11 @@ pub fn Jit(comptime I: type) type {
+             e.k64(8);
+             e.op(W.i64_shr_u);
+             e.set(l_jl);
++            // Active TLB bank pointer (constant for the whole kw_run call; used by tlbCheck).
++            e.get(l_cpu);
++            e.addr();
++            e.mem(W.i64_load, 3, cur_tlb_off);
++            e.set(l_tg);
+             e.use = &use;
+             var sets: RegSets = undefined;
+             if (rg) |r| {
+@@ -2643,8 +2649,8 @@ pub fn Jit(comptime I: type) type {
+ comptime {
+     // TLB index (va >> 8) & dtlb_mask assumes 16-byte entries, a power-of-two
+     // count, and read and write TLBs of the same length.
+-    std.debug.assert(@sizeOf(@typeInfo(@FieldType(@FieldType(Cpu, "priv"), "tlb_r")).array.child) == 16);
+-    std.debug.assert(std.math.isPowerOfTwo(@typeInfo(@FieldType(@FieldType(Cpu, "priv"), "tlb_r")).array.len));
+-    std.debug.assert(@typeInfo(@FieldType(@FieldType(Cpu, "priv"), "tlb_r")).array.len ==
+-        @typeInfo(@FieldType(@FieldType(Cpu, "priv"), "tlb_w")).array.len);
++    std.debug.assert(@sizeOf(@typeInfo(@FieldType(kwemu.TlbBank, "tlb_r")).array.child) == 16);
++    std.debug.assert(std.math.isPowerOfTwo(@typeInfo(@FieldType(kwemu.TlbBank, "tlb_r")).array.len));
++    std.debug.assert(@typeInfo(@FieldType(kwemu.TlbBank, "tlb_r")).array.len ==
++        @typeInfo(@FieldType(kwemu.TlbBank, "tlb_w")).array.len);
+ }
+diff --git a/src/emu/kwemu.zig b/src/emu/kwemu.zig
+index 6a4b985..447ffcf 100644
+--- a/src/emu/kwemu.zig
++++ b/src/emu/kwemu.zig
+@@ -57,6 +57,9 @@ const invalid_tag = std.math.maxInt(u64);
+ /// slow path (which invalidates the affected blocks). Never matches a vpn.
+ const code_flag: u64 = 1 << 63;
+ 
++/// Number of PGD-keyed TLB banks per CPU (each bank = 48.5 KiB: read, write, exec TLBs + exec_seen).
++pub const nbanks: usize = if (mib <= 16) 8 else 16;
++
+ /// Data TLB entry: host address = va +% add.
+ const Tlb = extern struct { tag: u64, add: u64 };
+ /// Exec TLB entry. `gen` is unique per fill (0 = invalid); a block is only
+@@ -68,6 +71,22 @@ const Tlb = extern struct { tag: u64, add: u64 };
+ /// be revalidated again and again.
+ const XTlb = extern struct { tag: u64, add: u64, gen: u64, _pad: u64 = 0 };
+ 
++/// One address space's TLB bank (pointed to by Priv.cur_tlb; JIT/AOT load cur_tlb once per region/function).
++pub const TlbBank = extern struct {
++    tlb_r: [dtlb_n]Tlb,
++    tlb_w: [dtlb_n]Tlb,
++    tlb_x: [2 * tlb_n]XTlb,
++    /// Pages (vpn & 4095) with an exec-TLB fill since the last flush of this bank.
++    exec_seen: [64]u64,
++};
++
++const BankMeta = extern struct {
++    pgd: u64,
++    /// Kernel-supplied non-zero pmap generation (0 = empty/invalid).
++    gen: u64,
++    lru: u64,
++};
++
+ const pte_v: u64 = 1 << 0;
+ const pte_r: u64 = 1 << 1;
+ const pte_w: u64 = 1 << 2;
+@@ -124,7 +143,7 @@ const nblocks = 2 * nsets;
+ /// compiled (`tenure`). A full nursery is reset without touching compiled
+ /// code (`resetNursery`); the tenured part is a ring whose oldest blocks
+ /// make room (their code is dropped).
+-const nops = bySize(usize, .{ if (record_on) 352 else 428, 640, 1280, 3072 }) * 1024;
++const nops = bySize(usize, .{ if (record_on) 324 else 400, 624, 1248, 3040 }) * 1024;
+ /// The tenured ring's size in ops (the nursery has the rest, 300K): it holds
+ /// the compiled set of one run of a Bun-based program, and a smaller
+ /// nursery made npm slower (a64/performance.md, Tenured ring).
+@@ -140,9 +159,15 @@ const ten_renumber: u32 = 0xf000_0000;
+ /// reset: its pc, host and compile countdown stay (a re-decode of the same
+ /// pc and host takes the countdown over), and it is never revalidated.
+ pub const op_gone: u32 = std.math.maxInt(u32);
+-const nmarks = 4096;
++const mark_ways = 4;
++const nmark_sets = bySize(usize, .{ 1024, 16384, 16384, 32768 });
++const nmarks = nmark_sets * mark_ways;
+ const no_tgen = std.math.maxInt(u64);
+-const mark_wild = std.math.maxInt(u64);
++const mark_valid: u64 = 1;
++const mark_aot: u64 = 2;
++const mark_page_mask: u64 = ~@as(u64, 3);
++const mark_wild_aot = std.math.maxInt(u64);
++const mark_wild_blk = std.math.maxInt(u64) - 2;
+ 
+ const a64_state = @import("../a64/state.zig");
+ const a64_tier = @import("../a64/tier.zig");
+@@ -270,8 +295,33 @@ pub const JitStats = extern struct {
+     /// (the key | 1 << 32, executions, of those calls from compiled code);
+     /// the last entry counts what finds no free entry.
+     gen_words: [3 * gen_words_n]u64 = @splat(0),
++    /// Profile counters (`Prof`), 0028.
++    prof: [prof_n]u64 = @splat(0),
++};
++
++pub const prof_n = 16;
++/// -Dkwemu-stats (0028): TLB and code-invalidation events, in JitStats.prof.
++pub const Prof = struct {
++    pub const flush_all = 0; // Cpu.flushAll (kw_flush_tlb_all, kw_set_pgd, range wider than the exec TLB)
++    pub const flush_range = 1; // kw_flush_tlb_range calls
++    pub const flush_range_pages = 2; // pages they covered (before the flushAll fallback)
++    pub const set_pgd = 3; // kw_set_pgd calls
++    pub const ic_ivau = 4; // IC IVAU executed
++    pub const ic_marked = 5; // ... whose page held decoded code (generations retired for every mapping)
++    pub const retire_all = 6; // retireAll calls
++    pub const bank_hit = 7; // kw_set_pgd_gen hit a cached TLB bank
++    pub const bank_miss = 8; // kw_set_pgd_gen missed and cleared a bank
++    pub const shared_stale = 9; // sharedStale() calls
++    pub const ss_flush = 10; // sharedStale from flushAll / flushRangeGen
++    pub const ss_store = 11; // sharedStale from codeStore
++    pub const ss_set = 12; // sharedStale from setSharedRegion
++    pub const ss_epoch = 13; // sharedStale from sharedEpochNow
+ };
+ 
++pub inline fn prof(cpu: *Cpu, i: usize, n: u64) void {
++    if (stats_on) cpu.priv.stats.jit.prof[i] += n;
++}
++
+ pub const gen_words_n = 256;
+ 
+ /// -Dkwemu-stats: count one execution of the `generic` op `raw` in
+@@ -313,10 +363,24 @@ const Priv = extern struct {
+     /// What the entries of the JIT's chain table must have been made under
+     /// (jitcore.zig, "chaining"; `chainStale`).
+     chain_gen: u64,
+-    /// Pages (vpn & 4095) with an exec-TLB fill since the last flushAll: the
+-    /// only ones that code trusted since may be on, whether or not their
+-    /// entry is still in tlb_x (`flushRange`).
+-    exec_seen: [64]u64,
++    /// Shared-region metadata for AOT cross-context validation persistence (kw_set_shared_region).
++    /// `shared_saved_*` remembers the last active nested shared-region mapping even if a non-nested task
++    /// runs briefly in between (which sets `shared_gen_cmp = 0xffff_ffff` without bumping `shared_gen`).
++    shared_start: u64,
++    shared_end: u64,
++    shared_root: u64,
++    shared_gen: u64,
++    shared_gep: u64,
++    shared_active: u32,
++    shared_saved_cmp: u32,
++    chain_gen_cmp: u32,
++    shared_gen_cmp: u32,
++    /// Pointer (byte address) to the active `banks[active_bank]` (loaded once at JIT/AOT entry).
++    cur_tlb: u64,
++    active_bank: u32,
++    _bank_pad: u32,
++    lru_tick: u64,
++    bank_meta: [nbanks]BankMeta,
+     /// Next free op of the nursery / end of the nursery (= start of the
+     /// tenured ring) / the ring's next free and oldest used op (numbers, see
+     /// `ten_renumber`) / its size - 1 (a power of two; tests shrink both
+@@ -328,9 +392,7 @@ const Priv = extern struct {
+     ten_mask: u64,
+     /// Counters, maintained only with -Dkwemu-stats (see `Stats`).
+     stats: Stats,
+-    tlb_r: [dtlb_n]Tlb,
+-    tlb_w: [dtlb_n]Tlb,
+-    tlb_x: [2 * tlb_n]XTlb,
++    banks: [nbanks]TlbBank,
+     marks: [nmarks]Mark,
+     blocks: [nblocks]Block,
+     /// Per set: the way the next new block replaces.
+@@ -398,51 +460,58 @@ pub const Cpu = extern struct {
+ 
+     // ---- TLB ------------------------------------------------------------------
+ 
+-    pub fn flushAll(self: *Cpu) void {
+-        self.codeChanged();
+-        self.flushAllKeep();
++    inline fn curBank(self: *Cpu) *TlbBank {
++        return @ptrFromInt(self.priv.cur_tlb);
+     }
+ 
+-    /// flushAll for an address-space switch (setPgd): every translation goes, but no mapping and no code content
+-    /// changed, so the validation epoch stays (`codeChanged`); the chain generation moves as for any flush.
+-    pub fn flushAllKeep(self: *Cpu) void {
+-        self.chainStale();
++    inline fn bankLive(self: *const Cpu, k: usize) bool {
++        return k == self.priv.active_bank or self.priv.bank_meta[k].gen != 0;
++    }
++
++    fn clearBank(self: *Cpu, k: usize) void {
++        const b = &self.priv.banks[k];
+         // Volatile stores: keep LLVM from turning this into a memset call.
+-        inline for (.{ &self.priv.tlb_r, &self.priv.tlb_w }) |tlb| {
++        inline for (.{ &b.tlb_r, &b.tlb_w }) |tlb| {
+             const p: [*]volatile Tlb = tlb;
+             for (0..dtlb_n) |i| p[i].tag = invalid_tag;
+         }
+-        const x: [*]volatile XTlb = &self.priv.tlb_x;
++        const x: [*]volatile XTlb = &b.tlb_x;
+         for (0..2 * tlb_n) |i| {
+             x[i].tag = invalid_tag;
+             x[i].gen = 0;
+         }
+-        const seen: [*]volatile u64 = &self.priv.exec_seen;
++        const seen: [*]volatile u64 = &b.exec_seen;
+         for (0..64) |i| seen[i] = 0;
++    }
++
++    pub fn flushAll(self: *Cpu) void {
++        prof(self, Prof.flush_all, 1);
++        self.priv.a64.code_epoch +%= 1; // codeChanged without its chainStale: flushAllKeep bumps the chain generation, once
++        for (&self.priv.bank_meta) |*m| m.gen = 0;
++        prof(self, Prof.ss_flush, 1);
++        self.sharedStale();
++        self.flushAllKeep();
++    }
++
++    /// flushAll for an address-space switch (setPgd): clears the active bank, but no mapping and no code content
++    /// changed, so the validation epoch stays (`codeChanged`); the chain generation moves as for any flush.
++    pub fn flushAllKeep(self: *Cpu) void {
++        self.chainStale();
++        self.clearBank(self.priv.active_bank);
+         if (jc.enabled) jc.check(self);
+     }
+ 
+-    pub fn flushRange(self: *Cpu, start: u64, end: u64) void {
+-        if (end <= start) return;
+-        const first = start >> page_shift;
+-        const last = (end - 1) >> page_shift;
+-        if (last - first >= tlb_n) return self.flushAll();
+-        // What compiled code may enter without a look-up (chain entries, block
+-        // keys) was found valid by a look-up since the last flushAll, on a
+-        // page that had an exec-TLB fill since then. If none of these pages
+-        // had, no exec-TLB entry is dropped below and every look-up answers
+-        // as before; a page whose entry was displaced since is still seen.
+-        // Most flushes are of data.
++    fn flushBankRange(b: *TlbBank, first: u64, last: u64) bool {
+         var code = false;
+         var vpn = first;
+         while (true) : (vpn += 1) {
+             const i: usize = @intCast(vpn & (tlb_n - 1));
+             const d: usize = @intCast(vpn & (dtlb_n - 1));
+             const bit = @as(u64, 1) << @intCast(vpn & 63);
+-            code = code or self.priv.exec_seen[@intCast(vpn >> 6 & 63)] & bit != 0;
+-            if (self.priv.tlb_r[d].tag == vpn) self.priv.tlb_r[d].tag = invalid_tag;
+-            if (self.priv.tlb_w[d].tag & ~code_flag == vpn) self.priv.tlb_w[d].tag = invalid_tag;
+-            for (self.priv.tlb_x[2 * i ..][0..2]) |*x| {
++            code = code or b.exec_seen[@intCast(vpn >> 6 & 63)] & bit != 0;
++            if (b.tlb_r[d].tag == vpn) b.tlb_r[d].tag = invalid_tag;
++            if (b.tlb_w[d].tag & ~code_flag == vpn) b.tlb_w[d].tag = invalid_tag;
++            for (b.tlb_x[2 * i ..][0..2]) |*x| {
+                 if (x.tag == vpn) {
+                     x.tag = invalid_tag;
+                     x.gen = 0;
+@@ -450,7 +519,78 @@ pub const Cpu = extern struct {
+             }
+             if (vpn == last) break;
+         }
+-        if (code) self.codeChanged();
++        return code;
++    }
++
++    pub fn flushRange(self: *Cpu, start: u64, end: u64) void {
++        self.flushRangeGen(start, end, 0);
++    }
++
++    /// Flush [start, end). When `new_gen != 0`, this flush belongs strictly to the active pmap whose
++    /// kernel generation just advanced to `new_gen`: flush only the active bank and record `new_gen`
++    /// on it (inactive banks on other CPUs will miss automatically via their old generation).
++    /// When `new_gen == 0` (legacy or nested shared-region flush), flush across every live bank.
++    pub fn flushRangeGen(self: *Cpu, start: u64, end: u64, new_gen: u64) void {
++        const keep_priv = new_gen == std.math.maxInt(u64);
++        if (end <= start) {
++            if (new_gen != 0 and !keep_priv) self.priv.bank_meta[self.priv.active_bank].gen = new_gen;
++            return;
++        }
++        const first = start >> page_shift;
++        const last = (end - 1) >> page_shift;
++        prof(self, Prof.flush_range, 1);
++        prof(self, Prof.flush_range_pages, last - first + 1);
++        if (last - first >= tlb_n) {
++            if (new_gen != 0) {
++                prof(self, Prof.flush_all, 1);
++                self.priv.a64.code_epoch +%= 1;
++                if (!keep_priv) self.priv.bank_meta[self.priv.active_bank].gen = new_gen else self.priv.bank_meta[self.priv.active_bank].gen = 0;
++                self.flushAllKeep();
++                return;
++            }
++            // Global / nested large range flush (new_gen == 0): clear banks.
++            // Only bump sharedStale if the flushed range overlaps shared region and is not a whole-AS pmap_destroy.
++            prof(self, Prof.flush_all, 1);
++            self.priv.a64.code_epoch +%= 1;
++            for (&self.priv.bank_meta) |*m| m.gen = 0;
++            if (self.priv.shared_root != 0 and start < self.priv.shared_end and end > self.priv.shared_start and (end - start) <= (@as(u64, 8) << 30)) {
++                prof(self, Prof.ss_flush, 1);
++                self.sharedStale();
++            }
++            self.flushAllKeep();
++            return;
++        }
++        if (new_gen != 0) {
++            const code = flushBankRange(self.curBank(), first, last);
++            if (!keep_priv) self.priv.bank_meta[self.priv.active_bank].gen = new_gen;
++            if (code) self.codeChanged();
++            return;
++        }
++        // Global / nested range flush (new_gen == 0): invalidate matching pages in all live banks;
++        // only invalidate shared_gen if an exec-TLB page in the shared region was actually flushed.
++        var code = false;
++        if (last - first < 16) {
++            for (0..nbanks) |k| {
++                if (self.bankLive(k)) {
++                    code = flushBankRange(&self.priv.banks[k], first, last) or code;
++                }
++            }
++        } else {
++            code = flushBankRange(self.curBank(), first, last);
++            for (0..nbanks) |k| {
++                if (k != self.priv.active_bank and self.priv.bank_meta[k].gen != 0) {
++                    self.priv.bank_meta[k].gen = 0;
++                    code = true;
++                }
++            }
++        }
++        if (code) {
++            if (self.priv.shared_root != 0 and start < self.priv.shared_end and end > self.priv.shared_start) {
++                prof(self, Prof.ss_flush, 1);
++                self.sharedStale();
++            }
++            self.codeChanged();
++        }
+     }
+ 
+     /// Retire every exec-TLB generation: each block is revalidated (same
+@@ -458,9 +598,13 @@ pub const Cpu = extern struct {
+     /// stays in the arena, so blocks that did not change cost one compare
+     /// of their raw words.
+     pub fn retireAll(self: *Cpu) void {
++        prof(self, Prof.retire_all, 1);
+         self.codeChanged();
+-        for (&self.priv.tlb_x) |*e| {
+-            if (e.gen != 0) e.gen = self.newGen();
++        for (0..nbanks) |k| {
++            if (!self.bankLive(k)) continue;
++            for (&self.priv.banks[k].tlb_x) |*e| {
++                if (e.gen != 0) e.gen = self.newGen();
++            }
+         }
+     }
+ 
+@@ -473,15 +617,22 @@ pub const Cpu = extern struct {
+     /// (an unmapped va has no decoded code that could still be trusted: its
+     /// unmap was flushed).
+     pub fn icInvalidate(self: *Cpu, va: u64) void {
++        prof(self, Prof.ic_ivau, 1);
+         self.codeChanged();
++        self.sharedStale();
+         const vpn = va >> page_shift;
+-        for (self.priv.tlb_x[2 * @as(usize, @intCast(vpn & (tlb_n - 1))) ..][0..2]) |*e| {
++        const b = self.curBank();
++        for (b.tlb_x[2 * @as(usize, @intCast(vpn & (tlb_n - 1))) ..][0..2]) |*e| {
+             if (e.tag == vpn and e.gen != 0) e.gen = self.newGen();
+         }
+         if (self.hostPageOf(va)) |page| {
+             if (self.isMarked(page)) {
+-                for (&self.priv.tlb_x) |*e| {
+-                    if (e.gen != 0 and e.tag != invalid_tag and (e.tag << page_shift) +% e.add == page) e.gen = self.newGen();
++                prof(self, Prof.ic_marked, 1);
++                for (0..nbanks) |k| {
++                    if (!self.bankLive(k)) continue;
++                    for (&self.priv.banks[k].tlb_x) |*e| {
++                        if (e.gen != 0 and e.tag != invalid_tag and (e.tag << page_shift) +% e.add == page) e.gen = self.newGen();
++                    }
+                 }
+             }
+         }
+@@ -492,9 +643,10 @@ pub const Cpu = extern struct {
+     /// fault or a TLB fill; null if it is not mapped.
+     pub fn hostPageOf(self: *Cpu, va: u64) ?u64 {
+         const vpn = va >> page_shift;
+-        const x = self.priv.tlb_x[2 * @as(usize, @intCast(vpn & (tlb_n - 1))) ..][0..2];
++        const b = self.curBank();
++        const x = b.tlb_x[2 * @as(usize, @intCast(vpn & (tlb_n - 1))) ..][0..2];
+         for (x) |e| if (e.tag == vpn) return (vpn << page_shift) +% e.add;
+-        const r = self.priv.tlb_r[@intCast(vpn & (dtlb_n - 1))];
++        const r = b.tlb_r[@intCast(vpn & (dtlb_n - 1))];
+         if (r.tag == vpn) return (vpn << page_shift) +% r.add;
+         if (va >> 48 != 0) return null;
+         var table = self.pgd;
+@@ -514,14 +666,14 @@ pub const Cpu = extern struct {
+     /// Host address of `va` if the read TLB maps all `len` bytes from it
+     /// within one page (else null: take the per-access path).
+     pub inline fn readFast(self: *Cpu, va: u64, comptime len: u64) ?u64 {
+-        const e = &self.priv.tlb_r[@intCast((va >> page_shift) & (dtlb_n - 1))];
++        const e = &self.curBank().tlb_r[@intCast((va >> page_shift) & (dtlb_n - 1))];
+         return if (e.tag == (va +% (len - 1)) >> page_shift) va +% e.add else null;
+     }
+     /// Host address of `va` if the write TLB maps all `len` bytes from it
+     /// within one page and the page holds no decoded code (else null: take
+     /// the per-access path, which tracks stores into code).
+     pub inline fn writeFast(self: *Cpu, va: u64, comptime len: u64) ?u64 {
+-        const e = &self.priv.tlb_w[@intCast((va >> page_shift) & (dtlb_n - 1))];
++        const e = &self.curBank().tlb_w[@intCast((va >> page_shift) & (dtlb_n - 1))];
+         return if (e.tag == (va +% (len - 1)) >> page_shift) va +% e.add else null;
+     }
+     pub inline fn hostRead(comptime T: type, addr: u64) T {
+@@ -534,9 +686,17 @@ pub const Cpu = extern struct {
+     /// A block that could be entered before may not be now.
+     pub inline fn chainStale(self: *Cpu) void {
+         self.priv.chain_gen +%= 1;
++        self.priv.chain_gen_cmp = @truncate((self.priv.chain_gen & 0x3fff_ffff) + 1);
+         if (jc.enabled and self.priv.chain_gen & 0xffff == 0) jc.chainClear(self);
+     }
+ 
++    pub inline fn sharedStale(self: *Cpu) void {
++        prof(self, Prof.shared_stale, 1);
++        self.priv.shared_gen +%= 1;
++        self.priv.shared_saved_cmp = @truncate(((self.priv.shared_gen & 0x3fff_ffff) + 1) | 0x8000_0000);
++        self.priv.shared_gen_cmp = if (self.priv.shared_active != 0) self.priv.shared_saved_cmp else 0xffff_ffff;
++    }
++
+     /// This CPU's validation epoch (aot.zig `validate`, docs/validation-epoch.md): moves with every chainStale()
+     /// except an address-space switch (flushAllKeep), that is, whenever code this CPU may have run from can differ
+     /// from what was checked: a store into watched code, a flush of a page with exec fills, IC IVAU, a retire, a
+@@ -605,14 +765,15 @@ pub const Cpu = extern struct {
+         const i: usize = @intCast(vpn & (tlb_n - 1));
+         const add = host -% (vpn << page_shift);
+         if (record_on and trace_on != 0) _ = kw_host_trace(1, vpn, host, @intFromEnum(access));
++        const b = self.curBank();
+         switch (access) {
+-            .read => self.priv.tlb_r[@intCast(vpn & (dtlb_n - 1))] = .{ .tag = vpn, .add = add },
+-            .write => self.priv.tlb_w[@intCast(vpn & (dtlb_n - 1))] = .{ .tag = if (self.isMarked(host)) vpn | code_flag else vpn, .add = add },
++            .read => b.tlb_r[@intCast(vpn & (dtlb_n - 1))] = .{ .tag = vpn, .add = add },
++            .write => b.tlb_w[@intCast(vpn & (dtlb_n - 1))] = .{ .tag = if (self.isMarked(host)) vpn | code_flag else vpn, .add = add },
+             .exec => {
+-                const x = self.priv.tlb_x[2 * i ..][0..2];
++                const x = b.tlb_x[2 * i ..][0..2];
+                 if (x[0].tag != invalid_tag) x[1] = x[0];
+                 x[0] = .{ .tag = vpn, .add = add, .gen = self.newGen() };
+-                self.priv.exec_seen[@intCast(vpn >> 6 & 63)] |= @as(u64, 1) << @intCast(vpn & 63);
++                b.exec_seen[@intCast(vpn >> 6 & 63)] |= @as(u64, 1) << @intCast(vpn & 63);
+             },
+         }
+         return host;
+@@ -622,7 +783,7 @@ pub const Cpu = extern struct {
+     inline fn readHost(self: *Cpu, va_in: u64) core.Error!u64 {
+         const va = tbi(va_in);
+         const vpn = va >> page_shift;
+-        const e = &self.priv.tlb_r[@intCast(vpn & (dtlb_n - 1))];
++        const e = &self.curBank().tlb_r[@intCast(vpn & (dtlb_n - 1))];
+         if (e.tag == vpn) return va +% e.add;
+         return (try self.translate(va, .read)) + (va & page_mask);
+     }
+@@ -630,7 +791,7 @@ pub const Cpu = extern struct {
+     /// Host address of `va` for an exec fetch.
+     pub inline fn execHost(self: *Cpu, va: u64) core.Error!u64 {
+         const vpn = va >> page_shift;
+-        const x = self.priv.tlb_x[2 * @as(usize, @intCast(vpn & (tlb_n - 1))) ..][0..2];
++        const x = self.curBank().tlb_x[2 * @as(usize, @intCast(vpn & (tlb_n - 1))) ..][0..2];
+         if (x[0].tag == vpn) return va +% x[0].add;
+         if (x[1].tag == vpn) return va +% x[1].add;
+         return (try self.translate(va, .exec)) + (va & page_mask);
+@@ -658,7 +819,7 @@ pub const Cpu = extern struct {
+     /// Generation of pc's exec-TLB entry (0 if it has none).
+     inline fn execGen(self: *Cpu, pc: u64) u64 {
+         const vpn = pc >> page_shift;
+-        const x = self.priv.tlb_x[2 * @as(usize, @intCast(vpn & (tlb_n - 1))) ..][0..2];
++        const x = self.curBank().tlb_x[2 * @as(usize, @intCast(vpn & (tlb_n - 1))) ..][0..2];
+         return if (x[0].tag == vpn) x[0].gen else if (x[1].tag == vpn) x[1].gen else 0;
+     }
+ 
+@@ -673,7 +834,7 @@ pub const Cpu = extern struct {
+         const va = tbi(va_in);
+         const vpn = va >> page_shift;
+         const i: usize = @intCast(vpn & (dtlb_n - 1));
+-        const e = &self.priv.tlb_w[i];
++        const e = &self.curBank().tlb_w[i];
+         if (e.tag == vpn) return va +% e.add;
+         if (e.tag != vpn | code_flag) _ = try self.translate(va, .write);
+         const host = va +% e.add;
+@@ -688,7 +849,7 @@ pub const Cpu = extern struct {
+         if ((va & page_mask) + size > page_size) return 0;
+         if (!write) return self.readHost(va) catch 0;
+         const vpn = va >> page_shift;
+-        const e = &self.priv.tlb_w[@intCast(vpn & (dtlb_n - 1))];
++        const e = &self.curBank().tlb_w[@intCast(vpn & (dtlb_n - 1))];
+         if (e.tag != vpn) {
+             if (e.tag == vpn | code_flag) return 0;
+             _ = self.translate(va, .write) catch return 0;
+@@ -699,33 +860,57 @@ pub const Cpu = extern struct {
+ 
+     // ---- decoded-code tracking ------------------------------------------------
+ 
+-    inline fn markSlot(self: *Cpu, host_page: u64) *Mark {
+-        return &self.priv.marks[@intCast((host_page >> page_shift) & (nmarks - 1))];
++    inline fn markSetIdx(host_page: u64) usize {
++        const p = host_page >> page_shift;
++        return @intCast((p ^ (p >> 14)) & (nmark_sets - 1));
++    }
++
++    inline fn markSet(self: *Cpu, host_page: u64) *[mark_ways]Mark {
++        return self.priv.marks[markSetIdx(host_page) * mark_ways ..][0..mark_ways];
+     }
+ 
+     fn isMarked(self: *Cpu, host: u64) bool {
+         const page = host & ~page_mask;
+-        const m = self.markSlot(page);
+-        return m.mask != 0 and (m.key == page | 1 or m.key == mark_wild);
++        const s = self.markSet(page);
++        if (s[0].key == mark_wild_blk or s[0].key == mark_wild_aot) return s[0].mask != 0;
++        for (s) |m| {
++            if ((m.key & mark_page_mask) == page and (m.key & mark_valid) != 0 and m.mask != 0) return true;
++        }
++        return false;
+     }
+ 
+     /// Record that `mask` chunks of `page` hold decoded code.
+     pub fn markCode(self: *Cpu, page: u64, mask: u64) void {
+-        switch (self.markChunks(page, mask)) {
++        self.markCodeFlags(page, mask, false);
++    }
++
++    /// Record that `mask` chunks of `page` hold validated AOT code (survives nursery resets).
++    pub fn markCodeAot(self: *Cpu, page: u64, mask: u64) void {
++        self.markCodeFlags(page, mask, true);
++    }
++
++    fn markCodeFlags(self: *Cpu, page: u64, mask: u64, aot_bit: bool) void {
++        switch (self.markChunks(page, mask, aot_bit)) {
+             .none => {},
+-            // Stores to this page must now take the slow path.
+-            .page => for (&self.priv.tlb_w) |*e| {
+-                if (e.tag != invalid_tag and e.tag & code_flag == 0 and (e.tag << page_shift) +% e.add == page)
+-                    e.tag |= code_flag;
++            // Stores to this page must now take the slow path (across all live banks).
++            .page => for (0..nbanks) |k| {
++                if (!self.bankLive(k)) continue;
++                for (&self.priv.banks[k].tlb_w) |*e| {
++                    if (e.tag != invalid_tag and e.tag & code_flag == 0 and (e.tag << page_shift) +% e.add == page)
++                        e.tag |= code_flag;
++                }
+             },
+-            // The slot became wild, or a wild slot got its first bits:
++            // The set became wild, or a wild set got its first bits:
+             // every page that hashes to it counts as marked now (isMarked),
+-            // so flag all their entries.
++            // so flag all their entries across all live banks.
+             .slot => {
+-                const idx = (page >> page_shift) & (nmarks - 1);
+-                for (&self.priv.tlb_w) |*e| {
+-                    if (e.tag != invalid_tag and e.tag & code_flag == 0 and ((((e.tag << page_shift) +% e.add) >> page_shift) & (nmarks - 1)) == idx)
+-                        e.tag |= code_flag;
++                const idx = markSetIdx(page);
++                for (0..nbanks) |k| {
++                    if (!self.bankLive(k)) continue;
++                    for (&self.priv.banks[k].tlb_w) |*e| {
++                        if (e.tag != invalid_tag and e.tag & code_flag == 0 and markSetIdx((e.tag << page_shift) +% e.add) == idx)
++                            e.tag |= code_flag;
++                    }
+                 }
+             },
+         }
+@@ -733,36 +918,38 @@ pub const Cpu = extern struct {
+ 
+     const Scan = enum { none, page, slot };
+ 
+-    /// The mark part of `markCode`: which write-TLB entries need the flag
+-    /// now. A slot keyed by one page flags that page's entries when its
+-    /// first bits are set (later fills check `isMarked`; a store clears an
+-    /// entry's flag only when the slot has no marked chunk left), so more
+-    /// chunks of a marked page need no scan. A wild slot (two pages or more
+-    /// share it) marks every page that hashes to it while its mask is not
+-    /// 0: when it becomes wild, or gets bits again after a store cleared
+-    /// them all, the entries of all those pages are flagged once; after
+-    /// that every fill and every entry of them is flagged already. (Before
+-    /// 2026-11-18 every mark of a wild slot scanned: about 300K scans of
+-    /// the 1024 entries per `npm --version`.)
+-    fn markChunks(self: *Cpu, page: u64, mask: u64) Scan {
+-        const m = self.markSlot(page);
+-        const key = page | 1;
+-        const was = m.mask;
+-        if (m.key == key) {
+-            m.mask |= mask;
+-            return if (was == 0) .page else .none;
+-        }
+-        if (m.key == mark_wild) {
+-            m.mask |= mask;
++    fn markChunks(self: *Cpu, page: u64, mask: u64, aot_bit: bool) Scan {
++        const s = self.markSet(page);
++        const flag: u64 = mark_valid | (if (aot_bit) mark_aot else 0);
++        if (s[0].key == mark_wild_blk or s[0].key == mark_wild_aot) {
++            const was = s[0].mask;
++            s[0].mask |= mask;
++            if (aot_bit) s[0].key = mark_wild_aot;
+             return if (was == 0) .slot else .none;
+         }
+-        if (m.key == 0 or was == 0) {
+-            m.key = key;
++        var free: ?*Mark = null;
++        for (s) |*m| {
++            if ((m.key & mark_page_mask) == page and (m.key & mark_valid) != 0) {
++                const was = m.mask;
++                m.key |= flag;
++                m.mask |= mask;
++                return if (was == 0) .page else .none;
++            }
++            if (free == null and (m.key == 0 or (m.mask == 0 and (m.key & mark_aot) == 0))) free = m;
++        }
++        if (free) |m| {
++            m.key = page | flag;
+             m.mask = mask;
+             return .page;
+         }
+-        m.key = mark_wild;
+-        m.mask |= mask;
++        var u = mask;
++        var has_aot = aot_bit;
++        for (s) |*m| {
++            u |= m.mask;
++            if ((m.key & mark_aot) != 0) has_aot = true;
++            m.* = .{ .key = 0, .mask = 0 };
++        }
++        s[0] = .{ .key = if (has_aot) mark_wild_aot else mark_wild_blk, .mask = u };
+         return .slot;
+     }
+ 
+@@ -771,19 +958,48 @@ pub const Cpu = extern struct {
+     /// still holds marked code.
+     noinline fn codeStore(self: *Cpu, host: u64, len: u64) bool {
+         const page = host & ~page_mask;
+-        const m = self.markSlot(page);
+-        if (m.key != page | 1 and m.key != mark_wild) return false;
++        const s = self.markSet(page);
+         const bits = chunkMask(host & page_mask, len);
+-        if (m.mask & bits != 0) {
+-            m.mask &= ~bits;
+-            self.codeChanged();
+-            for (&self.priv.tlb_x) |*e| {
+-                if (e.gen != 0 and (m.key == mark_wild or (e.tag << page_shift) +% e.add == page))
+-                    e.gen = self.newGen();
++        if (s[0].key == mark_wild_blk or s[0].key == mark_wild_aot) {
++            if (s[0].mask & bits != 0) {
++                if (s[0].key == mark_wild_aot) {
++                    prof(self, Prof.ss_store, 1);
++                    self.sharedStale();
++                }
++                s[0].mask &= ~bits;
++                self.codeChanged();
++                for (0..nbanks) |k| {
++                    if (!self.bankLive(k)) continue;
++                    for (&self.priv.banks[k].tlb_x) |*e| {
++                        if (e.gen != 0) e.gen = self.newGen();
++                    }
++                }
++                self.priv.smc = 1;
++            }
++            return s[0].mask != 0;
++        }
++        for (s) |*m| {
++            if ((m.key & mark_page_mask) == page and (m.key & mark_valid) != 0) {
++                if (m.mask & bits != 0) {
++                    if ((m.key & mark_aot) != 0) {
++                        prof(self, Prof.ss_store, 1);
++                        self.sharedStale();
++                    }
++                    m.mask &= ~bits;
++                    self.codeChanged();
++                    for (0..nbanks) |k| {
++                        if (!self.bankLive(k)) continue;
++                        for (&self.priv.banks[k].tlb_x) |*e| {
++                            if (e.gen != 0 and (e.tag << page_shift) +% e.add == page)
++                                e.gen = self.newGen();
++                        }
++                    }
++                    self.priv.smc = 1;
++                }
++                return m.mask != 0;
+             }
+-            self.priv.smc = 1;
+         }
+-        return m.mask != 0;
++        return false;
+     }
+ 
+     /// Drop every decoded block and all compiled code (kw_cpu_init,
+@@ -807,6 +1023,7 @@ pub const Cpu = extern struct {
+ 
+     fn clearMarks(self: *Cpu) void {
+         self.codeChanged(); // marked code stops being watched: whoever relied on the marks (aot.validate's fast path) must look again
++        self.sharedStale();
+         const ms: [*]volatile Mark = &self.priv.marks;
+         for (0..nmarks) |i| {
+             ms[i].key = 0;
+@@ -814,6 +1031,17 @@ pub const Cpu = extern struct {
+         }
+     }
+ 
++    fn clearNonAotMarks(self: *Cpu) void {
++        self.codeChanged();
++        const ms: [*]volatile Mark = &self.priv.marks;
++        for (0..nmarks) |i| {
++            if ((ms[i].key & mark_aot) == 0) {
++                ms[i].key = 0;
++                ms[i].mask = 0;
++            }
++        }
++    }
++
+     /// The nursery is full: discard the ops of every block decoded there.
+     /// Compiled blocks keep running (their ops are in the tenured part); the
+     /// other blocks stay in the table with their pc, host and compile
+@@ -823,8 +1051,8 @@ pub const Cpu = extern struct {
+         count(self, "resets", 1);
+         if (stats_on) a64_tier.axReset(self);
+         // Code marks are rebuilt from the blocks whose ops stay: only
+-        // tenured blocks can still be valid.
+-        self.clearMarks();
++        // tenured blocks (and validated AOT pages) remain marked.
++        self.clearNonAotMarks();
+         const bs: [*]volatile Block = &self.priv.blocks;
+         for (0..nblocks) |i| {
+             if (bs[i].pc == std.math.maxInt(u64) or bs[i].op == op_gone) continue;
+@@ -832,13 +1060,16 @@ pub const Cpu = extern struct {
+                 if (jc.enabled) std.debug.assert(bs[i].jx.st < jc.compiled);
+                 bs[i].op = op_gone;
+                 bs[i].tgen = no_tgen;
+-            } else _ = self.markChunks(bs[i].host & ~page_mask, bs[i].mask);
++            } else _ = self.markChunks(bs[i].host & ~page_mask, bs[i].mask, false);
+         }
+         // Stores into the marked pages take the slow path (markCode does
+-        // this per page).
+-        for (&self.priv.tlb_w) |*e| {
+-            if (e.tag != invalid_tag and e.tag & code_flag == 0 and self.isMarked((e.tag << page_shift) +% e.add))
+-                e.tag |= code_flag;
++        // this per page), across all live banks.
++        for (0..nbanks) |k| {
++            if (!self.bankLive(k)) continue;
++            for (&self.priv.banks[k].tlb_w) |*e| {
++                if (e.tag != invalid_tag and e.tag & code_flag == 0 and self.isMarked((e.tag << page_shift) +% e.add))
++                    e.tag |= code_flag;
++            }
+         }
+         self.priv.ops_used = 0;
+     }
+@@ -941,7 +1172,7 @@ pub const Cpu = extern struct {
+     // ---- memory interface used by the ISA's instructions ----------------------
+ 
+     pub inline fn load(self: *Cpu, comptime T: type, va: u64) core.Error!T {
+-        const e = &self.priv.tlb_r[@intCast((va >> page_shift) & (dtlb_n - 1))];
++        const e = &self.curBank().tlb_r[@intCast((va >> page_shift) & (dtlb_n - 1))];
+         if (e.tag == (va +% (@sizeOf(T) - 1)) >> page_shift) return hostLoad(T, va +% e.add);
+         return self.loadSlow(T, va);
+     }
+@@ -959,7 +1190,7 @@ pub const Cpu = extern struct {
+ 
+     /// Returns true if the store hit decoded code (the block must end).
+     pub inline fn storeChk(self: *Cpu, comptime T: type, va: u64, v: T) core.Error!bool {
+-        const e = &self.priv.tlb_w[@intCast((va >> page_shift) & (dtlb_n - 1))];
++        const e = &self.curBank().tlb_w[@intCast((va >> page_shift) & (dtlb_n - 1))];
+         if (e.tag == (va +% (@sizeOf(T) - 1)) >> page_shift) {
+             hostStore(T, va +% e.add, v);
+             return false;
+@@ -1013,7 +1244,7 @@ pub const Cpu = extern struct {
+             .read => _ = try self.readHost(va),
+             .write => {
+                 const vpn = tbi(va) >> page_shift;
+-                if (self.priv.tlb_w[@intCast(vpn & (dtlb_n - 1))].tag & ~code_flag != vpn) _ = try self.translate(va, .write);
++                if (self.curBank().tlb_w[@intCast(vpn & (dtlb_n - 1))].tag & ~code_flag != vpn) _ = try self.translate(va, .write);
+             },
+             .exec => _ = try self.execHost(va),
+         }
+@@ -1039,7 +1270,7 @@ pub const Cpu = extern struct {
+         // A generation is unique to one fill, so a block whose tgen equals
+         // either entry of pc's exec-TLB set was validated under that live
+         // fill of its own page.
+-        const x = self.priv.tlb_x[2 * @as(usize, @intCast((pc >> page_shift) & (tlb_n - 1))) ..][0..2];
++        const x = self.curBank().tlb_x[2 * @as(usize, @intCast((pc >> page_shift) & (tlb_n - 1))) ..][0..2];
+         const g0 = x[0].gen;
+         const g1 = x[1].gen;
+         const b0 = &self.priv.blocks[set];
+@@ -1100,7 +1331,7 @@ comptime {
+     std.debug.assert(@sizeOf(usize) == 8); // pointer field in kw_cpu
+     std.debug.assert(@sizeOf(Cpu) <= cpu_size);
+     // harness.zig reads this layout
+-    std.debug.assert(@sizeOf(Stats) == (11 + 192 + (if (stats_on) 2 + 192 + 40 + 64 + 3 * gen_words_n else 0)) * 8);
++    std.debug.assert(@sizeOf(Stats) == (11 + 192 + (if (stats_on) 2 + 192 + 40 + 64 + 3 * gen_words_n + prof_n else 0)) * 8);
+     if (stats_on) std.debug.assert(jc.Jx.end <= 64);
+     std.debug.assert(cpu_size == c.KW_CPU_SIZE);
+     std.debug.assert(abi_version == c.KW_ABI_VERSION);
+@@ -1132,6 +1363,17 @@ pub fn cpuInit(cpu: *Cpu) void {
+     for (from + @sizeOf(@FieldType(Priv, "ops")) / 8..cpu_size / 8) |i| words[i] = 0;
+     cpu.priv.hart = .{}; // no exclusive monitor open
+     cpu.priv.gen = 1;
++    cpu.priv.chain_gen_cmp = 1;
++    cpu.priv.shared_start = 0;
++    cpu.priv.shared_end = 0;
++    cpu.priv.shared_root = 0;
++    cpu.priv.shared_gen = 1;
++    cpu.priv.shared_gep = 0;
++    cpu.priv.shared_active = 0;
++    cpu.priv.shared_saved_cmp = 0x8000_0001;
++    cpu.priv.shared_gen_cmp = 0xffff_ffff;
++    cpu.priv.active_bank = 0;
++    cpu.priv.cur_tlb = @intFromPtr(&cpu.priv.banks[0]);
+     cpu.priv.nursery = nops - ten_default;
+     cpu.priv.ten_mask = ten_default - 1;
+     cpu.flushAll();
+@@ -1140,10 +1382,108 @@ pub fn cpuInit(cpu: *Cpu) void {
+     if (record_on) Rec.start(cpu);
+ }
+ 
++/// Declare the active address space's nested shared-region mapping [start, end) backed by `root`.
++/// Calling with root == 0 disables shared-gen persistence for the current address space.
++/// When unchanged across context switches, shared-region AOT entries remain valid without re-validation.
++pub fn setSharedRegion(cpu: *Cpu, start: u64, end: u64, root: u64) void {
++    if (root == 0 or start >= end) {
++        cpu.priv.shared_active = 0;
++        cpu.priv.shared_gen_cmp = 0xffff_ffff;
++        return;
++    }
++    if (cpu.priv.shared_root == root and cpu.priv.shared_start == start) {
++        if (end >= cpu.priv.shared_end) {
++            cpu.priv.shared_active = 1;
++            cpu.priv.shared_gen_cmp = cpu.priv.shared_saved_cmp;
++            return;
++        }
++        // A task with a shrunken clean shared range (e.g. unnested early): do not permanently shrink
++        // shared_end for all other tasks if it would drop most of __TEXT; just run this task non-shared.
++        if (end - start < (512 << 20) and cpu.priv.shared_end - cpu.priv.shared_start >= (512 << 20)) {
++            cpu.priv.shared_active = 0;
++            cpu.priv.shared_gen_cmp = 0xffff_ffff;
++            return;
++        }
++    }
++    cpu.priv.shared_root = root;
++    cpu.priv.shared_start = start;
++    cpu.priv.shared_end = end;
++    cpu.priv.shared_active = 1;
++    prof(cpu, Prof.ss_set, 1);
++    cpu.sharedStale();
++}
++
++pub fn bankGen(cpu: *const Cpu, pgd: u64) u64 {
++    for (0..nbanks) |k| {
++        const m = &cpu.priv.bank_meta[k];
++        if (m.pgd == pgd and m.gen != 0) return m.gen;
++    }
++    return 0;
++}
++
+ pub fn setPgd(cpu: *Cpu, pgd: u64) void {
++    setPgdGen(cpu, pgd, 0);
++}
++
++pub fn setPgdGen(cpu: *Cpu, pgd: u64, gen: u64) void {
++    prof(cpu, Prof.set_pgd, 1);
+     cpu.pgd = pgd;
+-    cpu.flushAllKeep(); // not flushAll: no code changed; aot.validate compares the frames behind each page instead
+     cpu.priv.hart.resv = core.no_resv;
++    if (gen == 0) {
++        cpu.priv.bank_meta[cpu.priv.active_bank].gen = 0;
++        cpu.flushAllKeep();
++        return;
++    }
++    for (0..nbanks) |k| {
++        const m = &cpu.priv.bank_meta[k];
++        if (m.gen == gen and m.pgd == pgd) {
++            cpu.priv.lru_tick +%= 1;
++            m.lru = cpu.priv.lru_tick;
++            if (cpu.priv.active_bank != k) {
++                cpu.priv.active_bank = @intCast(k);
++                cpu.priv.cur_tlb = @intFromPtr(&cpu.priv.banks[k]);
++            }
++            cpu.chainStale();
++            if (jc.enabled) jc.check(cpu);
++            prof(cpu, Prof.bank_hit, 1);
++            return;
++        }
++    }
++    // Miss: reuse a stale slot for the same pgd if present, else an empty slot, else the LRU bank.
++    var victim: usize = 0;
++    var found = false;
++    for (0..nbanks) |k| {
++        if (cpu.priv.bank_meta[k].pgd == pgd and cpu.priv.bank_meta[k].gen != 0) {
++            victim = k;
++            found = true;
++            break;
++        }
++    }
++    if (!found) {
++        for (0..nbanks) |k| {
++            if (cpu.priv.bank_meta[k].gen == 0) {
++                victim = k;
++                found = true;
++                break;
++            }
++        }
++    }
++    if (!found) {
++        var best = cpu.priv.bank_meta[0].lru;
++        victim = 0;
++        for (1..nbanks) |k| {
++            if (cpu.priv.bank_meta[k].lru < best) {
++                best = cpu.priv.bank_meta[k].lru;
++                victim = k;
++            }
++        }
++    }
++    cpu.priv.lru_tick +%= 1;
++    cpu.priv.bank_meta[victim] = .{ .pgd = pgd, .gen = gen, .lru = cpu.priv.lru_tick };
++    cpu.priv.active_bank = @intCast(victim);
++    cpu.priv.cur_tlb = @intFromPtr(&cpu.priv.banks[victim]);
++    cpu.flushAllKeep();
++    prof(cpu, Prof.bank_miss, 1);
+ }
+ 
+ pub fn clearReservation(cpu: *Cpu) void {
+@@ -1155,6 +1495,7 @@ pub fn clearReservation(cpu: *Cpu) void {
+ /// ask the new host for its JIT, then drop every decoded block.
+ pub fn hostReset(cpu: *Cpu) void {
+     if (jc.enabled) jc.forgetHost(cpu);
++    cpu.priv.a64.aot = .{};
+     cpu.resetCache();
+ }
+ 

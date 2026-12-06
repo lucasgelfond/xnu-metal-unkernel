@@ -94,11 +94,11 @@ static int gFBCursor = 1;   /* boot-arg wasm_fb_cursor=0: no cursor plane */
 static uint32_t gWidth = 1024, gHeight = 768;
 static constexpr uint32_t kRefreshHz = 60;
 /*
- * boot-arg wasm_vsync_hz=N (1..60, default 60): how often VSyncs are sent; the display still says 60 Hz (a mode of another rate made
+ * boot-arg wasm_vsync_hz=N (1..60, default 30): how often VSyncs are sent; the display still says 60 Hz (a mode of another rate made
  * WindowServer pick a scaled mode without the wallpaper). WindowServer composites once per VSync while anything moves (a blinking caret,
- * the wait cursor, the Dock); emulated, a frame costs tens of ms of the one CPU (docs/perf-profile.md, 2026-12-02).
+ * the wait cursor, the Dock); emulated, a frame costs tens of ms of CPU (docs/perf-profile.md, 2026-12-02).
  */
-static uint32_t gVSyncHz = kRefreshHz;
+static uint32_t gVSyncHz = 30;
 static constexpr uint32_t kTimingID = 2, kColorID = 1;
 static uint8_t *gFB;            /* the scanout: gWidth x gHeight BGRA */
 

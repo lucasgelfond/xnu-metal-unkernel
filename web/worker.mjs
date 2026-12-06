@@ -60,7 +60,7 @@ const MARKER = ['System', 'Library', 'LaunchDaemons', 'org.xnu-wasm.console.plis
 // PREP_VERSION: bump it with every change of web/multiuser-prep.sh that existing images need (the disabled-services list, say).
 // multiuser-prep.sh ends by creating /private/var/db/xnu-wasm-prep-v<PREP_VERSION>; an image with the console job but without
 // this marker (prepared by an older script) gets the prep again, in single-user mode before launchd reads disabled.plist.
-export const PREP_VERSION = 3;
+export const PREP_VERSION = 4;
 const PREP_MARKER = ['private', 'var', 'db', `xnu-wasm-prep-v${PREP_VERSION}`];
 function checkDisk(dev, name) {
   const vol = hfsVolume(dev, name, () => {});
@@ -359,6 +359,7 @@ self.onmessage = async ({ data: m }) => {
       const prep = multi && (!ready || (!raw.prepCurrent && m.env.XNU_PREPCHECK !== '0'));   // the page types web/multiuser-prep.sh, then exit (also for a prepared image of an older prep version)
       const args = m.env.XNU_BOOTARGS || '';
       if ((!multi || prep) && !/(^|\s)-s(\s|$)/.test(args)) m.env.XNU_BOOTARGS = ('-s ' + args).trim();
+      if (multi && !('XNU_AOT' in m.env)) m.env.XNU_AOT = '1';
       post({ type: 'mode', mode: multi ? 'multi' : 'single', prep });
       post({ type: 'status', text: multi ? (prep ? 'multi-user (preparing this image from single-user first)' : 'multi-user boot') : 'single-user boot' });
     }

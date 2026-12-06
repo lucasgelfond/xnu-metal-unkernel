@@ -90,8 +90,14 @@ enum { KW_ACCESS_READ, KW_ACCESS_WRITE, KW_ACCESS_EXEC };
 KW(kw_cpu_init) extern void kw_cpu_init(struct kw_cpu *cpu);
 KW(kw_run) extern uint32_t kw_run(struct kw_cpu *cpu, struct kw_regs *regs);
 KW(kw_set_pgd) extern void kw_set_pgd(struct kw_cpu *cpu, uint64_t pgd);
+KW(kw_set_pgd_gen) extern void kw_set_pgd_gen(struct kw_cpu *cpu, uint64_t pgd, uint64_t gen);
+KW(kw_bank_gen) extern uint64_t kw_bank_gen(const struct kw_cpu *cpu, uint64_t pgd);
+KW(kw_set_shared_region) extern void kw_set_shared_region(struct kw_cpu *cpu, uint64_t start, uint64_t end, uint64_t root);
 KW(kw_flush_tlb_all) extern void kw_flush_tlb_all(struct kw_cpu *cpu);
 KW(kw_flush_tlb_range) extern void kw_flush_tlb_range(struct kw_cpu *cpu, uint64_t start, uint64_t end);
+KW(kw_flush_tlb_range_gen) extern void kw_flush_tlb_range_gen(struct kw_cpu *cpu, uint64_t start, uint64_t end, uint64_t new_gen);
+KW(kw_code_changed) extern void kw_code_changed(void);   /* patches/kwemu/0026: the validation epoch (docs/validation-epoch.md) */
+KW(kw_shared_code_changed) extern void kw_shared_code_changed(void);
 #ifdef XNU_WASM_KW_PGD_FLUSH
 /* kwemu patches/kwemu/0025: a page-table change in any address space (the decoded blocks of a page that is mapped again at the same address stay valid over a switch) */
 KW(kw_flush_tlb_range_pgd) extern void kw_flush_tlb_range_pgd(struct kw_cpu *cpu, uint64_t pgd, uint64_t start, uint64_t end);
@@ -135,19 +141,49 @@ static uint8_t wasm_kw_cpu_store[KW_CPU_SIZE] __attribute__((aligned(64)));
 static struct wasm_kw {
 	struct kw_cpu *cpu;
 	uint64_t pgd;
+	uint64_t pgd_gen;
 	bool ready;
+	bool code_dirty;        /* the kernel wrote into an executable user page on this CPU since it last entered user mode */
 	struct kw_regs regs;
 } wasm_kw[XNU_SMP_MAX_CPUS];
-#define wasm_kw_cpu   (wasm_kw[xnu_smp_self()].cpu)
-#define wasm_kw_regs  (wasm_kw[xnu_smp_self()].regs)
-#define wasm_kw_ready (wasm_kw[xnu_smp_self()].ready)
-#define wasm_kw_pgd   (wasm_kw[xnu_smp_self()].pgd)
+#define wasm_kw_cpu     (wasm_kw[xnu_smp_self()].cpu)
+#define wasm_kw_regs    (wasm_kw[xnu_smp_self()].regs)
+#define wasm_kw_ready   (wasm_kw[xnu_smp_self()].ready)
+#define wasm_kw_pgd     (wasm_kw[xnu_smp_self()].pgd)
+#define wasm_kw_pgd_gen (wasm_kw[xnu_smp_self()].pgd_gen)
+#define wasm_kw_dirty   (wasm_kw[xnu_smp_self()].code_dirty)
 #else
 static struct kw_cpu *const wasm_kw_cpu = (struct kw_cpu *)(void *)wasm_kw_cpu_store;
 static struct kw_regs wasm_kw_regs;
 static bool wasm_kw_ready;
 static uint64_t wasm_kw_pgd;
+static uint64_t wasm_kw_pgd_gen;
+static bool wasm_kw_dirty;
 #endif
+
+/* wasm_pmap.c's hooks of the validation epoch. kw_code_changed() is one atomic add on kwemu's global epoch. */
+void xnu_wasm_code_changed(void);
+void xnu_wasm_shared_code_changed(void);
+void xnu_wasm_user_code_written(void);
+void
+xnu_wasm_code_changed(void)
+{
+	kw_code_changed();
+}
+void
+xnu_wasm_shared_code_changed(void)
+{
+	kw_shared_code_changed();
+}
+
+/* the kernel stores into a page that is mapped executable (xnu_wasm_user_ptr): once now, for the CPUs that run meanwhile,
+ * and once more where this CPU enters user mode, when the stores are done */
+void
+xnu_wasm_user_code_written(void)
+{
+	wasm_kw_dirty = true;
+	kw_code_changed();
+}
 
 /* boot-arg wasm_user_trace=1: log every user-mode event (2: every return to user, 3: events with lr/fp/sp) */
 static int wasm_user_trace;
@@ -269,7 +305,12 @@ void
 xnu_wasm_kw_flush_range_self(uint64_t start, uint64_t end)
 {
 	if (wasm_kw_ready) {
-		kw_flush_tlb_range(wasm_kw_cpu, start, end);
+		if (start & (1ULL << 63)) {
+			kw_flush_tlb_range(wasm_kw_cpu, start & ~(1ULL << 63), end);
+		} else {
+			/* Private-pmap shootdown (root != 0): flush only active bank, keep other banks and shared_gen intact. */
+			kw_flush_tlb_range_gen(wasm_kw_cpu, start, end, ~0ULL);
+		}
 	}
 }
 
@@ -283,20 +324,21 @@ xnu_wasm_kw_flush_all_self(void)
 #endif
 
 void
-xnu_wasm_user_tlb_flush(uint64_t root, uint64_t start, uint64_t end)
+xnu_wasm_user_tlb_flush_gen(uint64_t root, uint64_t start, uint64_t end, uint64_t new_gen)
 {
 #if XNU_WASM_SMP
 	xnu_smp_shootdown(root, start, end);    /* root 0: every CPU */
 #endif
-#ifdef XNU_WASM_KW_PGD_FLUSH
-	if (wasm_kw_ready) {
-		kw_flush_tlb_range_pgd(wasm_kw_cpu, root, start, end);
-	}
-#else
 	if (wasm_kw_ready && root == wasm_kw_pgd) {
-		kw_flush_tlb_range(wasm_kw_cpu, start, end);
+		kw_flush_tlb_range_gen(wasm_kw_cpu, start, end, new_gen);
+		wasm_kw_pgd_gen = new_gen;
 	}
-#endif
+}
+
+void
+xnu_wasm_user_tlb_flush(uint64_t root, uint64_t start, uint64_t end)
+{
+	xnu_wasm_user_tlb_flush_gen(root, start, end, 0);
 }
 
 bool
@@ -317,16 +359,44 @@ xnu_wasm_user_tlb_flush_current(uint64_t start, uint64_t end)
 	}
 }
 
+#define WASM_PMAP_FL_LOG 8
+struct wasm_pmap_fl {
+	uint64_t s[WASM_PMAP_FL_LOG];
+	uint64_t e[WASM_PMAP_FL_LOG];
+};
+
 void
-xnu_wasm_user_set_root(uint64_t root)
+xnu_wasm_user_set_root_gen(uint64_t root, uint64_t gen, const struct wasm_pmap_fl *fl,
+    uint64_t sh_start, uint64_t sh_end, uint64_t sh_root)
 {
-	if (wasm_kw_ready && root != wasm_kw_pgd) {
+	if (!wasm_kw_ready) {
+		return;
+	}
+	kw_set_shared_region(wasm_kw_cpu, sh_start, sh_end, sh_root);
+	if (root != wasm_kw_pgd || gen != wasm_kw_pgd_gen) {
 #if XNU_WASM_SMP
 		xnu_smp_set_root(root);
 #endif
-		kw_set_pgd(wasm_kw_cpu, root);
+		uint64_t cached = (gen != 0 && fl != NULL) ? kw_bank_gen(wasm_kw_cpu, root) : 0;
+		if (cached != 0 && (cached >> 32) == (gen >> 32) && gen > cached && (gen - cached) <= WASM_PMAP_FL_LOG) {
+			/* Warm bank hit with 1..8 small missed range flushes: switch without clearing and replay them! */
+			kw_set_pgd_gen(wasm_kw_cpu, root, cached);
+			for (uint64_t g = cached + 1; g <= gen; g++) {
+				unsigned slot = (unsigned)(g & (WASM_PMAP_FL_LOG - 1));
+				kw_flush_tlb_range_gen(wasm_kw_cpu, fl->s[slot], fl->e[slot], g);
+			}
+		} else {
+			kw_set_pgd_gen(wasm_kw_cpu, root, gen);
+		}
 		wasm_kw_pgd = root;
+		wasm_kw_pgd_gen = gen;
 	}
+}
+
+void
+xnu_wasm_user_set_root(uint64_t root)
+{
+	xnu_wasm_user_set_root_gen(root, 0, NULL, 0, 0, 0);
 }
 
 /*
@@ -519,7 +589,17 @@ xnu_wasm_user_loop(void)
 #if XNU_WASM_SMP
 		kw_setup();     /* this CPU's: interrupts are masked, so the thread stays on it */
 #endif
-		xnu_wasm_user_set_root((uint64_t)th->map->pmap->ttep);
+		{
+			pmap_t pm = th->map->pmap;
+			uint64_t sh_start = 0, sh_end = 0, sh_root = 0;
+			if (pm->nested_pmap != PMAP_NULL && pm->reserved3 > (uint64_t)pm->nested_region_addr) {
+				sh_start = (uint64_t)pm->nested_region_addr;
+				sh_end = pm->reserved3;
+				sh_root = (uint64_t)pm->nested_pmap->ttep;
+			}
+			xnu_wasm_user_set_root_gen((uint64_t)pm->ttep, pm->reserved2, (const struct wasm_pmap_fl *)pm->reserved0,
+			    sh_start, sh_end, sh_root);
+		}
 		kw_set_tpidrro(wasm_kw_cpu, th->machine.cthread_self);
 		/* MRS CNTVCT_EL0 in user mode (mach_absolute_time): the host's counter
 		 * as of this run, not kwemu's retired-instruction count (user time ran
@@ -531,6 +611,10 @@ xnu_wasm_user_loop(void)
 		recount_enter_user();
 		xnu_wasm_counter_latch = 0;
 		kw_clear_reservation(wasm_kw_cpu);
+		if (__improbable(wasm_kw_dirty)) {
+			wasm_kw_dirty = false;
+			kw_code_changed();
+		}
 		state_to_kw(th, &wasm_kw_regs);
 #if XNU_WASM_SMP
 		wasm_kw_cpu->budget = xnu_smp_fuzz_budget(USER_BUDGET);
@@ -556,7 +640,21 @@ xnu_wasm_user_loop(void)
 		uint32_t kind;
 		for (;;) {
 			kind = kw_run(wasm_kw_cpu, &wasm_kw_regs);
-			if (xnu_smp_user_exit() != 0 || kind != KW_EV_INTERRUPT || xnu_smp_user_reenter() != 0) {
+			if (xnu_smp_user_exit() != 0) {
+				break;
+			}
+			if (kind == KW_EV_BUDGET && !xnu_wasm_prof) {
+				uint64_t now = ml_get_hwclock();
+				if (!xnu_smp_timer_due(now)) {
+					kw_set_counter(wasm_kw_cpu, now);
+					wasm_kw_cpu->budget = xnu_smp_fuzz_budget(USER_BUDGET);
+					if (xnu_smp_user_reenter() != 0) {
+						break;
+					}
+					continue;
+				}
+			}
+			if (kind != KW_EV_INTERRUPT || xnu_smp_user_reenter() != 0) {
 				break;
 			}
 		}
