@@ -272,7 +272,8 @@ function askSnapshot() {
       if (state.refused) throw new Error(state.refused);
       seal = diskDev?.seal?.();
       if (!seal) throw new Error('this disk keeps no changes in browser storage (a snapshot needs a picked disk image read on demand, not ?direct=1 or ?import=1)');
-      const r = await snap.saveMachine(state, { stamp: snapCtx.stamp, disk: { key: diskDev.key, ...seal }, extra: { flows: flowsOf(netRef), tail, fb: fbArgs } });
+      const stamp = await snapCtx.getStamp();
+      const r = await snap.saveMachine(state, { stamp, disk: { key: diskDev.key, ...seal }, extra: { flows: flowsOf(netRef), tail, fb: fbArgs } });
       diskDev.sealKeep(seal.token);
       say({ ok: true, ms: Math.round(r.ms), pauseMs: Math.round(performance.now() - t0), raw: r.raw, packed: r.packed, bytes: r.bytes, runs: r.runs, gpuMs: r.gpuMs ?? null, scanMs: r.scanMs, packMs: r.packMs, memMiB: Math.round(state.memory.byteLength / 2 ** 20), overlayBytes: seal.dataBytes });
     } catch (e) {
@@ -291,7 +292,7 @@ self.onmessage = async ({ data: m }) => {
   if (m.type === 'gpuStats') { if (gpuWorker) gpuWorker.postMessage(m); else post({ type: 'gpuStats', stats: gpuStats?.() ?? null }); return; }
   if (m.type === 'snapshot') { askSnapshot(); return; }
   if (m.type !== 'boot') return;
-  let raw = null;
+  let raw = null, diskP = null;
   try {
     const t0 = performance.now();
     // what this browser can do (web/compat.mjs): stop with a clear message, pick the guest's RAM
@@ -313,6 +314,74 @@ self.onmessage = async ({ data: m }) => {
       let a = 0, z = 0; for (const [x, y] of got.values()) { a += x; z += y; }
       post({ type: 'status', text: `downloading the kernel: ${(a / 2 ** 20).toFixed(0)} of ${(z / 2 ** 20).toFixed(0)} MB`, progress: { phase: 'kernel', done: a, total: z } });
     };
+    // Kick off all startup I/O in parallel: kernel + kwemu (+ secondary CPU modules), disk open,
+    // network stack import, and GPU Worker init. None of these depend on each other until createKernel().
+    const sib = (u, a, b) => u.replace(new RegExp(a.replace('.', '\\.') + '$'), b);
+    const ro = !!m.env.XNU_DISK_RO;
+    diskP = (async () => {
+      if (m.diskFile && m.direct) return fileDisk(m.diskFile, ro);
+      if (m.diskUrl || (m.diskFile && m.lazy)) return await lazyDev(m.diskUrl || m.diskFile, ro, true, m.cache !== false);
+      if (m.diskFile || m.diskName) {
+        try { return await opfsDisk(m.diskFile, m.diskName || 'disk.img', ro); }
+        catch (e) {   // no OPFS here (a private window, WebKit's ephemeral storage, the quota): read the image in place
+          if (!m.diskFile) throw e;
+          post({ type: 'status', text: `browser storage refused the image (${e.message}): reading it in place, changes kept in memory` });
+          return await lazyDev(m.diskFile, ro, false);
+        }
+      }
+      return null;
+    })();
+    const netP = m.wisp ? Promise.all([import('/vendor/net.mjs'), import('/vendor/net-wisp.mjs')]).then(([{ NetStack }, { wispBackend }]) => {
+      const n = new NetStack({ backend: wispBackend(m.wisp), log: (t) => print(t + '\n') });
+      post({ type: 'status', text: `network: Wisp ${m.wisp}` });
+      netRef = n;
+      return n;
+    }) : Promise.resolve(null);
+    // Start the SMP GPU Worker right away in parallel with wasm downloads (it only needs XNU_GPU_* env vars).
+    let gpuSab = null;
+    const gpuWorkerP = (m.gpu && self.navigator?.gpu && m.cpus >= 1) ? (async () => {
+      const { gpuChannel, gpuChannelBuffer } = await import('../host/smp/gpu-channel.mjs');
+      gpuSab = gpuChannelBuffer();
+      gpuWorker = new Worker(new URL('./gpu-worker.mjs', import.meta.url), { type: 'module', name: 'gpu' });
+      const ready = new Promise((res, rej) => {
+        gpuWorker.onmessage = ({ data: g }) => {
+          if (g.type === 'print') print(g.text);
+          else if (g.type === 'gpuReply') { const r = gpuReplies.get(g.id); gpuReplies.delete(g.id); r?.(g); }
+          else if (g.type === 'ready') res(g);
+          else if (g.type === 'failed') rej(new Error(g.message));
+          else post(g);                           // status, gpuFrame, gpuStats: for the page
+        };
+        gpuWorker.onerror = (e) => rej(new Error(`the GPU Worker: ${e.message}`));
+      });
+      gpuWorker.postMessage({ type: 'start', gpu: { ...m.gpu }, env: { ...m.env }, sab: gpuSab }, m.gpu.canvas ? [m.gpu.canvas] : []);
+      const g = await ready;
+      post({ type: 'status', text: `host GPU: WebGPU in its own Worker${g.translator ? '' : ' (no shader translator)'}` });
+      const ch = gpuChannel(gpuSab, () => smpArea(), 0, (t) => print(t + '\n'));
+      gpuAdapter = () => g.adapter; ch.facts = g.facts;
+      const ask = (type, body = {}, transfer = []) => new Promise((res, rej) => {
+        const id = ++gpuReqId;
+        gpuReplies.set(id, (r) => (r.error ? rej(new Error(r.error)) : res(r)));
+        gpuWorker.postMessage({ type, id, ...body }, transfer);
+      });
+      ch.idle = () => ask('gpuIdle');
+      ch.save = async () => {
+        const r = await ask('gpuSave');
+        if (r.refused) return { refused: r.refused };
+        return { json: r.json, blobs: r.blobs, textureBytes: r.textureBytes, textureCount: r.textureCount, ms: r.ms,
+          textures: async function* () { for (;;) { const t = await ask('gpuTexture'); if (t.done) return; yield t.value; } } };
+      };
+      ch.load = async (g2) => {
+        const blobs = [], seen = new Set();
+        for (let i = 0; ; i++) { let b; try { b = g2.blob(i); } catch { break; } if (!b) break; if (seen.has(b.buffer)) b = b.slice(); seen.add(b.buffer); blobs.push(b); }
+        await ask('gpuLoad', { json: g2.json, blobs }, blobs.map((b) => b.buffer).filter((b) => b instanceof ArrayBuffer));
+      };
+      ch.showAgain = () => { gpuWorker.postMessage({ type: 'gpuShow' }); return true; };
+      return ch;
+    })() : null;
+    const othersP = m.cpus >= 2 ? Promise.all([
+      fetchBytes(sib(m.kernelUrl, 'xnu.wasm', 'xnu-cpu.wasm')),
+      fetchBytes(sib(m.kwemuUrl, 'kwemu.wasm', 'kwemu-cpu.wasm')),
+    ]) : Promise.resolve(null);
     let kernel, kwemu;
     try { [kernel, kwemu] = await Promise.all([fetchBytes(m.kernelUrl, progress(m.kernelUrl)), fetchBytes(m.kwemuUrl, progress(m.kwemuUrl))]); }
     catch (e) {   // web/compat.mjs plan(): a build without the 32-bit kernel (build/xnu32.wasm): the memory64 one
@@ -321,31 +390,14 @@ self.onmessage = async ({ data: m }) => {
       [kernel, kwemu] = await Promise.all([fetchBytes(m.fallback.kernelUrl), fetchBytes(m.fallback.kwemuUrl)]);
       post({ type: 'build', build: m.fallback.build });
     }
-    // ?cpus=N (N >= 2): a kernel built for several CPUs (XNU_SMP=1; ?kernel= its shared/xnu.wasm): the other CPUs' instances,
-    // xnu-cpu.wasm and kwemu-cpu.wasm next to it, run in Workers of their own (host/smp/cpus.mjs)
-    let smp = null;
-    if (m.cpus >= 1) {
-      const sib = (u, a, b) => u.replace(new RegExp(a.replace('.', '\\.') + '$'), b);
-      const others = m.cpus < 2 ? null : await Promise.all([fetchBytes(sib(m.kernelUrl, 'xnu.wasm', 'xnu-cpu.wasm')), fetchBytes(sib(m.kwemuUrl, 'kwemu.wasm', 'kwemu-cpu.wasm'))]);
-      smp = { cpu: 0, ncpus: m.cpus, others: others && { kernel: others[0], kwemu: others[1], env: { ...m.env } } };
-    }
+    const others = await othersP;
     const tFetch = performance.now();
     const mem64 = moduleMemory64(kernel);
     m.env.XNU_DRAM_MIB = String(pickDram(m.env, m.compat || {}, { desktop: mem64 && (!!m.gpu || fullBoot(m)) }).mib);
     const gpuNotice = m.gpu && !mem64 ? gpu32Notice(m.compat || {}) : null;
     if (gpuNotice) print(`[gpu] ${gpuNotice}\n`);
-    const ro = !!m.env.XNU_DISK_RO;
     if (m.diskFile || m.diskName || m.diskUrl) post({ type: 'status', text: 'opening the disk', progress: { phase: 'disk' } });
-    if (m.diskFile && m.direct) raw = fileDisk(m.diskFile, ro);
-    else if (m.diskUrl || (m.diskFile && m.lazy)) raw = await lazyDev(m.diskUrl || m.diskFile, ro, true, m.cache !== false);
-    else if (m.diskFile || m.diskName) {
-      try { raw = await opfsDisk(m.diskFile, m.diskName || 'disk.img', ro); }
-      catch (e) {   // no OPFS here (a private window, WebKit's ephemeral storage, the quota): read the image in place
-        if (!m.diskFile) throw e;
-        post({ type: 'status', text: `browser storage refused the image (${e.message}): reading it in place, changes kept in memory` });
-        raw = await lazyDev(m.diskFile, ro, false);
-      }
-    }
+    raw = await diskP;
     const tDisk = performance.now();
     diskDev = raw; diskStatsView = m.diskStats ? new Float64Array(m.diskStats) : null;
     if (raw && diskStatsView) {   // counters out to the page every ~250 ms of disk activity, not only when the kernel idles
@@ -361,65 +413,29 @@ self.onmessage = async ({ data: m }) => {
       post({ type: 'mode', mode: multi ? 'multi' : 'single', prep });
       post({ type: 'status', text: multi ? (prep ? 'multi-user (preparing this image from single-user first)' : 'multi-user boot') : 'single-user boot' });
     }
-    let net = null;
-    if (m.wisp) {
-      const { NetStack } = await import('/vendor/net.mjs');
-      const { wispBackend } = await import('/vendor/net-wisp.mjs');
-      net = new NetStack({ backend: wispBackend(m.wisp), log: (t) => print(t + '\n') });
-      post({ type: 'status', text: `network: Wisp ${m.wisp}` });
-      netRef = net;
+    // ?cpus=N (N >= 2): a kernel built for several CPUs (XNU_SMP=1): created after env mutations (XNU_DRAM_MIB / XNU_BOOTARGS)
+    let smp = null;
+    if (m.cpus >= 1) {
+      smp = { cpu: 0, ncpus: m.cpus, others: others && { kernel: others[0], kwemu: others[1], env: { ...m.env } } };
     }
-    let gpu = null, gpuMem = null, gpuSab = null;
-    if (m.gpu && self.navigator?.gpu && smp) {
-      // several CPUs: the host GPU in a Worker of its own (host/smp/gpu-channel.mjs says why), every CPU calls it directly
-      const { gpuChannel, gpuChannelBuffer } = await import('../host/smp/gpu-channel.mjs');
-      gpuSab = gpuChannelBuffer();
-      gpuWorker = new Worker(new URL('./gpu-worker.mjs', import.meta.url), { type: 'module', name: 'gpu' });
-      const ready = new Promise((res, rej) => {
-        gpuWorker.onmessage = ({ data: g }) => {
-          if (g.type === 'print') print(g.text);
-          else if (g.type === 'gpuReply') { const r = gpuReplies.get(g.id); gpuReplies.delete(g.id); r?.(g); }
-          else if (g.type === 'ready') res(g);
-          else if (g.type === 'failed') rej(new Error(g.message));
-          else post(g);                           // status, gpuFrame, gpuStats: for the page
-        };
-        gpuWorker.onerror = (e) => rej(new Error(`the GPU Worker: ${e.message}`));
-      });
-      gpuWorker.postMessage({ type: 'start', gpu: { ...m.gpu }, env: m.env, sab: gpuSab }, m.gpu.canvas ? [m.gpu.canvas] : []);
-      const g = await ready;
-      post({ type: 'status', text: `host GPU: WebGPU in its own Worker${g.translator ? '' : ' (no shader translator)'}` });
-      gpu = gpuChannel(gpuSab, () => smpArea(), 0, (t) => print(t + '\n'));
+    const net = await netP;
+    let gpu = null, gpuMem = null;
+    if (gpuWorkerP) {
+      gpu = await gpuWorkerP;
       smp.gpuChannel = gpuSab;
-      gpuAdapter = () => g.adapter; gpu.facts = g.facts;
-      // a saved machine's host GPU lives in the GPU Worker: its state comes and goes by message (web/gpu-worker.mjs)
-      const ask = (type, body = {}, transfer = []) => new Promise((res, rej) => {
-        const id = ++gpuReqId;
-        gpuReplies.set(id, (r) => (r.error ? rej(new Error(r.error)) : res(r)));
-        gpuWorker.postMessage({ type, id, ...body }, transfer);
-      });
-      gpu.idle = () => ask('gpuIdle');
-      gpu.save = async () => {
-        const r = await ask('gpuSave');
-        if (r.refused) return { refused: r.refused };
-        return { json: r.json, blobs: r.blobs, textureBytes: r.textureBytes, textureCount: r.textureCount, ms: r.ms,
-          textures: async function* () { for (;;) { const t = await ask('gpuTexture'); if (t.done) return; yield t.value; } } };
-      };
-      gpu.load = async (g2) => {
-        const blobs = [], seen = new Set();
-        for (let i = 0; ; i++) { let b; try { b = g2.blob(i); } catch { break; } if (!b) break; if (seen.has(b.buffer)) b = b.slice(); seen.add(b.buffer); blobs.push(b); }
-        await ask('gpuLoad', { json: g2.json, blobs }, blobs.map((b) => b.buffer).filter((b) => b instanceof ArrayBuffer));
-      };
-      gpu.showAgain = () => { gpuWorker.postMessage({ type: 'gpuShow' }); return true; };
     } else if (m.gpu && self.navigator?.gpu) {
       const { startHostGpu } = await import('./gpu-host.mjs');
       const h = await startHostGpu({ opts: m.gpu, env: m.env, post, print, flush, memory: () => gpuMem.buffer });
       gpu = h.gpu; gpuStats = h.stats; gpuAdapter = h.adapter;
     }
-    // what a saved machine belongs to (web/snapshot.mjs); the options above are final here
-    const stamp = await snap.machineStamp({ kernel, kwemu, env: m.env, wisp: m.wisp, gpu, adapter: gpuAdapter(), disk: raw?.key ? { key: raw.key } : null, mode: m.mode, smp }).catch((e) => ({ unavailable: String(e) }));
+    // Snapshot stamp: start un-awaited right after createKernel (or before it on resume) so normal boots
+    // never block on 20 JS fetches + ~55 MiB SHA-256, while still stamping the running code at boot time.
+    let stampP = null;
+    const getStamp = () => (stampP ??= snap.machineStamp({ kernel, kwemu, env: m.env, wisp: m.wisp, gpu, adapter: gpuAdapter(), disk: raw?.key ? { key: raw.key } : null, mode: m.mode, smp }).catch((e) => ({ unavailable: String(e) })));
+    if (m.resume) getStamp();   // overlap stamp hashing with createKernel() on resume boots
     // XNU_LOOP_WATCH=1 (measurements): the disk's counters every 30 s (reads, bytes, HTTP requests and their time)
     if (m.env.XNU_LOOP_WATCH) setInterval(() => { const st = diskDev?.stats?.(); if (st) print(`[disk] ${(performance.now() / 1000).toFixed(0)} s: ${JSON.stringify(st)}\n`); }, 30000);
-    const k = await createKernel({
+    const makeKernel = () => createKernel({
       kernel, kwemu, smp,
       ramdisk: m.ramdisk ? new Uint8Array(m.ramdisk) : null,
       disk: raw ? hfsVolume(raw, m.diskFile?.name || m.diskName || 'disk.img', print) : null,
@@ -428,28 +444,40 @@ self.onmessage = async ({ data: m }) => {
       sleep: m.input ? ((idx) => (ms) => { fbFlush(); diskStatsSave(); Atomics.wait(idx, 0, Atomics.load(idx, 0), ms); })(new Int32Array(m.input, 0, 2)) : null,
       fb: fbPresent, planes, events: ringEvents(m.events), gpu, memoryLimitMiB: caps.memoryMiB || 0,
     });
-    fbMemory = k.memory; kStats = k.stats;
-    gpuMem = k.memory;
-    kRef = k; snapCtx = { stamp, smp: !!smp, yields: !!(m.wisp || m.gpu || m.env.XNU_YIELD === '1') };
-    smpArea = () => k.smp?.area;
-    gpuWorker?.postMessage({ type: 'memory', memory: k.memory });
+    let k = await makeKernel();
+    const bindKernel = (inst) => {
+      fbMemory = inst.memory; kStats = inst.stats;
+      gpuMem = inst.memory;
+      kRef = inst; snapCtx = { getStamp, smp: !!smp, yields: !!(m.wisp || m.gpu || m.env.XNU_YIELD === '1') };
+      smpArea = () => inst.smp?.area;
+      gpuWorker?.postMessage({ type: 'memory', memory: inst.memory });
+    };
+    bindKernel(k);
+    if (!m.resume) getStamp();   // compute in background during boot so Save sees the booted code with zero pause
     const tInst = performance.now();
     let resumed = null;
     if (m.resume) {
       post({ type: 'status', text: 'resuming the saved machine', progress: { phase: 'boot' } });
       const t1 = performance.now();
+      const stamp = await getStamp();
       const o = await snap.openMachine({ stamp, disk: (d) => (!raw?.sealCheck ? 'this boot has no disk that keeps changes' : d.key !== raw.key ? `another disk image (${d.key})` : raw.sealCheck(d)) });
       if (o.refused) {
         print(`[snapshot] not resumed: ${o.refused}; a normal boot instead\n`);
         post({ type: 'resume', ok: false, why: o.refused });
       } else {
+        let verified = false;
         try {
-          raw.sealRevert(o.meta.disk);
-          const jit = await snap.readJit(o.src, o.meta, { codec: snap.codec });
-          await k.restore(o.meta, snap.memoryWriter(o.src, o.meta, { codec: snap.codec, hash: snap.hash }), jit);
+          // Stream in exact file order (memory -> JIT -> GPU -> header) so the 32-byte file checksum is verified in one pass!
+          let jitRaw = null;
+          const jitPromise = o.meta.jit ? snap.readJit(o.src, o.meta, { codec: snap.codec, onRead: (b) => { jitRaw = b; } }) : null;
+          await k.restore(o.meta, snap.memoryWriter(o.src, o.meta, { codec: snap.codec, hash: snap.hash, onRead: o.onRead }), jitPromise ? await jitPromise : null);
+          if (jitRaw) o.onRead(jitRaw);
           const tMem = performance.now();
-          const g = await snap.readGpu(o.src, o.meta, { codec: snap.codec });
+          const g = await snap.readGpu(o.src, o.meta, { codec: snap.codec, onRead: o.onRead });
+          o.verify();
+          verified = true;
           if (g) { try { await gpu.load(g); } finally { g.close(); } }
+          raw.sealRevert(o.meta.disk);
           const pl = snap.planesFromJson(o.meta);
           if (pl) planes.load(pl);
           const flows = netRef ? resetFlows(netRef, o.meta.extra.flows ?? []) : 0;
@@ -461,7 +489,17 @@ self.onmessage = async ({ data: m }) => {
           resumed = { ok: true, ms: Math.round(performance.now() - t1), memMs: Math.round(tMem - t1), waitMs: wait, flows, mib: Math.round(snap.savedBytes(o.meta) / 2 ** 20) };
           post({ type: 'resume', ...resumed });
         } catch (e) {
-          throw new Error(`the saved machine could not be restored (${e && e.message || e}); open the page without ?resume=1 for a normal boot`);
+          if (!verified) {
+            // Damaged/truncated snapshot detected before GPU/disk commit: discard the mutated kernel and fall back to a clean normal boot.
+            const why = String(e && e.message || e);
+            print(`[snapshot] not resumed: ${why}; a normal boot instead\n`);
+            post({ type: 'resume', ok: false, why });
+            await k.smp?.stop?.();
+            k = await makeKernel();
+            bindKernel(k);
+          } else {
+            throw new Error(`the saved machine could not be restored (${e && e.message || e}); open the page without ?resume=1 for a normal boot`);
+          }
         } finally { o.close(); }
       }
     }
@@ -487,6 +525,7 @@ self.onmessage = async ({ data: m }) => {
     flush();
     post({ type: 'error', message: String(e && e.stack || e) });
   } finally {
-    raw?.close();
+    if (raw) raw.close();
+    else if (diskP) try { (await diskP)?.close?.(); } catch {}
   }
 };

@@ -24,6 +24,6 @@ bison -d -o parser.c $M/parser.y
 "$FLEX" -o lexxer.c $M/lexxer.l
 cp parser.h y.tab.h
 # handler.c is dead code (not in the Xcode project)
-cc -O1 -w -D_GNU_SOURCE -include "$HERE/compat.h" -I$M -I. -Ishim -o migcom \
+cc -std=gnu17 -O1 -w -D_GNU_SOURCE -include "$HERE/compat.h" -I$M -I. -Ishim -o migcom \
   $M/{error,global,header,mig,routine,server,statement,string,type,user,utils}.c parser.c lexxer.c
 echo "built $W/migcom"

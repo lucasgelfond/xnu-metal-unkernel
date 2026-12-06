@@ -29,14 +29,29 @@ export function drive(gen) {
 // a memory's 16 KiB pages that are not zero, joined into runs of at most PART bytes: [offset, length]. touched (optional, a host that
 // knows which pages were ever written: one flag per page) skips the others without reading them.
 export function nonzeroRuns(u8, touched = null) {
-  const runs = [], w = new BigUint64Array(u8.buffer, u8.byteOffset, Math.floor(u8.byteLength / 8)), n = CHUNK / 8;
-  if (touched && (u8.byteOffset || touched.length !== Math.ceil(u8.byteLength / CHUNK))) touched = null;
-  const isZero = (off) => { if (touched && !touched[off / CHUNK]) return true; const a = off / 8, e = Math.min(w.length, a + n); for (let i = a; i < e; i++) if (w[i] !== 0n) return false; return true; };
-  for (let off = 0; off < u8.byteLength;) {
+  const runs = [], len = u8.byteLength, aligned = (u8.byteOffset & 3) === 0;
+  const wlen = aligned ? Math.floor(len / 4) : 0;
+  const w = aligned ? new Uint32Array(u8.buffer, u8.byteOffset, wlen) : null, n = CHUNK / 4;
+  if (touched && (u8.byteOffset || touched.length !== Math.ceil(len / CHUNK))) touched = null;
+  const isZero = (off) => {
+    if (touched && !touched[off / CHUNK]) return true;
+    const b1 = Math.min(len, off + CHUNK);
+    if (w) {
+      const a = off / 4, e = Math.min(wlen, a + n);
+      let i = a;
+      for (; i + 3 < e; i += 4) if ((w[i] | w[i + 1] | w[i + 2] | w[i + 3]) !== 0) return false;
+      for (; i < e; i++) if (w[i] !== 0) return false;
+      for (let j = e * 4; j < b1; j++) if (u8[j] !== 0) return false;
+      return true;
+    }
+    for (let j = off; j < b1; j++) if (u8[j] !== 0) return false;
+    return true;
+  };
+  for (let off = 0; off < len;) {
     if (isZero(off)) { off += CHUNK; continue; }
     let end = off + CHUNK;
-    while (end < u8.byteLength && end - off < PART && !isZero(end)) end += CHUNK;
-    runs.push([off, Math.min(end, u8.byteLength) - off]);
+    while (end < len && end - off < PART && !isZero(end)) end += CHUNK;
+    runs.push([off, Math.min(end, len) - off]);
     off = end;
   }
   return runs;
@@ -126,23 +141,32 @@ export function* writeSnapshot(state, { codec, hash, out: sink, id, stamp = {}, 
 }
 
 // { meta } of a file that checks out, or { refused: why }; changes nothing. stamp: this machine's. disk(meta.disk) -> why not, or null.
-export function checkSnapshot(src, { codec, hash, stamp, disk = null }) {
+// skipBodyHash: verify MAGIC/header/stamp/disk upfront without scanning the whole file twice; caller verifies the body checksum while streaming parts.
+export function checkSnapshot(src, { codec, hash, stamp, disk = null, skipBodyHash = false }) {
   try {
     const size = src.size;
     if (size < MAGIC.length + TAIL) return { refused: 'not a snapshot (too short)' };
-    if (new TextDecoder().decode(src.read(8, 0)) !== MAGIC) return { refused: 'not a snapshot' };
-    const sum = hash.create();
-    for (let pos = 0; pos < size - SUM; pos += 8 << 20) sum.update(src.read(Math.min(8 << 20, size - SUM - pos), pos));
-    const tail = src.read(TAIL, size - TAIL), got = sum.digest();
-    for (let i = 0; i < SUM; i++) if (got[i] !== tail[4 + i]) return { refused: 'damaged (its checksum differs)' };
-    const hlen = new DataView(tail.buffer, tail.byteOffset, 4).getUint32(0, true), meta = JSON.parse(new TextDecoder().decode(src.read(hlen, size - TAIL - hlen)));
+    const magicBytes = src.read(8, 0);
+    if (new TextDecoder().decode(magicBytes) !== MAGIC) return { refused: 'not a snapshot' };
+    const tail = src.read(TAIL, size - TAIL);
+    const hlen = new DataView(tail.buffer, tail.byteOffset, 4).getUint32(0, true);
+    if (hlen === 0 || MAGIC.length + hlen + TAIL > size) return { refused: 'damaged (bad header length)' };
+    const headerBytes = src.read(hlen, size - TAIL - hlen);
+    const meta = JSON.parse(new TextDecoder().decode(headerBytes));
     if (meta.version !== 2) return { refused: `snapshot version ${meta.version}` };
     if (meta.codec !== codec.name || meta.hash !== hash.name) return { refused: `another host's file (${meta.codec}/${meta.hash}, here ${codec.name}/${hash.name})` };
     const bad = stampMismatch(meta.stamp, stamp);
     if (bad) return { refused: `another machine (${bad})` };
     const d = disk?.(meta);
     if (d) return { refused: d };
-    return { meta };
+    const expectedSum = tail.subarray(4);
+    if (!skipBodyHash) {
+      const sum = hash.create();
+      for (let pos = 0; pos < size - SUM; pos += 8 << 20) sum.update(src.read(Math.min(8 << 20, size - SUM - pos), pos));
+      const got = sum.digest();
+      for (let i = 0; i < SUM; i++) if (got[i] !== expectedSum[i]) return { refused: 'damaged (its checksum differs)' };
+    }
+    return { meta, magicBytes, headerBytes, lenBytes: tail.subarray(0, 4), expectedSum };
   } catch (e) {
     return { refused: `unreadable (${e.message})` };
   }
@@ -153,26 +177,37 @@ export const savedBytes = (meta) => meta.mem.reduce((a, [, ...runs]) => a + runs
 
 // for createKernel().restore(meta, writeMemory): the memory (zero but for what its module's data segments filled, which restore() clears), then
 // what it holds is compared with the saved one's hash. A Promise where the codec is asynchronous.
-export function memoryWriter(src, meta, { codec, hash }) {
+// Pipelines up to 4 concurrent decompressions for asynchronous codecs (browser DecompressionStream).
+export function memoryWriter(src, meta, { codec, hash, onRead = null }) {
   return (u8) => drive((function* () {
     const mh = memoryHasher(u8.byteLength, hash);
+    const ahead = codec.sync ? 1 : 4, pend = [];
     let pos = MAGIC.length;
-    for (const [zLen, ...runs] of meta.mem) {
-      let n0 = 0; for (let i = 1; i < runs.length; i += 2) n0 += runs[i];
-      const d = yield codec.decompress(src.read(zLen, pos), n0); pos += zLen;
+    const finish = function* () {
+      const [runs, p] = pend.shift(), d = yield p;
       let n = 0;
       for (let i = 0; i < runs.length; i += 2) { u8.set(d.subarray(n, n + runs[i + 1]), runs[i]); n += runs[i + 1]; mh.add([runs[i], runs[i + 1]], u8); }
       if (n !== d.length) throw new Error(`a part of ${d.length} bytes, expected ${n}`);
+    };
+    for (const [zLen, ...runs] of meta.mem) {
+      let n0 = 0; for (let i = 1; i < runs.length; i += 2) n0 += runs[i];
+      const raw = src.read(zLen, pos); pos += zLen;
+      if (onRead) onRead(raw);
+      pend.push([runs, codec.decompress(raw, n0)]);
+      while (pend.length >= ahead) yield* finish();
     }
+    while (pend.length) yield* finish();
     if (mh.hex() !== meta.memSha) throw new Error('the restored memory differs from the saved one');
   })());
 }
 
 // the saved JIT modules ([slot, bytes] pairs) or null; a Promise where the codec is asynchronous
-export function readJit(src, meta, { codec }) {
+export function readJit(src, meta, { codec, onRead = null }) {
   if (!meta.jit) return null;
   return drive((function* () {
-    const d = yield codec.decompress(src.read(meta.jit.zLen, jitAt(meta)), 0), v = new DataView(d.buffer, d.byteOffset, d.length), out = [];
+    const raw = src.read(meta.jit.zLen, jitAt(meta));
+    if (onRead) onRead(raw);
+    const d = yield codec.decompress(raw, 0), v = new DataView(d.buffer, d.byteOffset, d.length), out = [];
     for (let p = 0; p < d.length;) {
       const slot = v.getUint32(p, true), len = v.getUint32(p + 4, true);
       out.push([slot, d.subarray(p + 8, p + 8 + len)]);
@@ -182,14 +217,14 @@ export function readJit(src, meta, { codec }) {
   })());
 }
 
-// the host GPU's state for gpu.load(): { json, blob(i) } (the blobs are decompressed when asked for where the codec is synchronous, else all
-// at once, here), or null; close() it. A Promise where the codec is asynchronous.
-export function readGpu(src, meta, { codec }) {
+// the host GPU's state for gpu.load(): { json, blob(i) } (the blobs are decompressed when asked for where the codec is synchronous, else in
+// parallel batches of 4, here), or null; close() it. A Promise where the codec is asynchronous.
+export function readGpu(src, meta, { codec, onRead = null }) {
   if (!meta.gpu) return null;
   const at = [];
   let pos = jitAt(meta) + (meta.jit?.zLen ?? 0);
   for (const [, z] of meta.gpu.sizes) { at.push(pos); pos += z; }
-  const one = (i) => { const [n, z] = meta.gpu.sizes[i]; return codec.decompress(src.read(z, at[i]), n); };
+  const one = (i) => { const [n, z] = meta.gpu.sizes[i]; const raw = src.read(z, at[i]); if (onRead) onRead(raw); return codec.decompress(raw, n); };
   const check = (i, d) => {
     if (d.length !== meta.gpu.sizes[i][0]) throw new Error('the GPU state is damaged');
     return new Uint8Array(d.buffer.byteLength === d.length ? d.buffer : d.buffer.slice(d.byteOffset, d.byteOffset + d.length));   // (a buffer of its own: typed arrays are made over it)
@@ -197,8 +232,12 @@ export function readGpu(src, meta, { codec }) {
   const text = (u) => new TextDecoder().decode(u);
   if (codec.sync) return { json: text(check(0, one(0))), blob: (i) => check(i + 1, one(i + 1)), close() {} };
   return (async () => {
-    const all = [];
-    for (let i = 0; i < meta.gpu.sizes.length; i++) all.push(check(i, await one(i)));
+    const all = [], pend = [], ahead = 4;
+    for (let i = 0; i < meta.gpu.sizes.length; i++) {
+      pend.push([i, one(i)]);
+      while (pend.length >= ahead) { const [idx, p] = pend.shift(); all.push(check(idx, await p)); }
+    }
+    while (pend.length) { const [idx, p] = pend.shift(); all.push(check(idx, await p)); }
     return { json: text(all[0]), blob: (i) => all[i + 1], close() { all.length = 0; } };
   })();
 }

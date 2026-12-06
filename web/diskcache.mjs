@@ -12,11 +12,28 @@
 const MAGIC = 0x31434458;   // 'XDC1'
 const HDR = 64;
 
-export function diskCache({ data, index }, { size, gran = 256 * 1024, capBytes = 8 * 2 ** 30, sample = 0, maxWindow = 16 }) {
+export function diskCache({ data, index }, { size, gran = 256 * 1024, capBytes = 8 * 2 ** 30, sample = 0, maxWindow = 16, memCap = 16 * 2 ** 20 }) {
   const n = Math.ceil(size / gran);
   const slotOf = new Int32Array(n).fill(-1);
-  const st = { hits: 0, fills: 0, fillBytes: 0, readAhead: 0, full: 0, errors: 0 };
+  const st = { hits: 0, memHits: 0, fills: 0, fillBytes: 0, readAhead: 0, full: 0, errors: 0 };
   let slots = 0, off = false;
+  // In-memory LRU of immutable source granules (key: granule index -> Uint8Array(gran)): avoids repeated
+  // synchronous OPFS SyncAccessHandle.read syscalls on hot HFS+ metadata and shared-cache pages, and lets
+  // fill() serve the triggering read straight from RAM instead of reading right back out of OPFS.
+  const maxMem = Math.max(0, Math.floor(memCap / gran));
+  const memLru = new Map();
+  const memPut = (g, buf) => {
+    if (!maxMem) return;
+    if (memLru.has(g)) memLru.delete(g);
+    memLru.set(g, buf);
+    while (memLru.size > maxMem) memLru.delete(memLru.keys().next().value);
+  };
+  const memGet = (g) => {
+    const b = memLru.get(g);
+    if (!b) return null;
+    memLru.delete(g); memLru.set(g, b);
+    return b;
+  };
   // header: magic, gran, size lo/hi, sample hash lo/hi
   const want = new Uint32Array([MAGIC, gran, size % 2 ** 32, Math.floor(size / 2 ** 32), sample >>> 0, Math.floor(sample / 2 ** 32) >>> 0]);
   const have = new Uint32Array(want.length);
@@ -45,7 +62,7 @@ export function diskCache({ data, index }, { size, gran = 256 * 1024, capBytes =
     let w = streak >= 2 ? Math.min(maxWindow, 2 ** (streak - 1)) : 1;
     let cnt = 1;
     while (cnt < w && g + cnt < n && slotOf[g + cnt] < 0) cnt++;
-    if (slots + cnt > capBytes / gran) { st.full++; return false; }
+    if (slots + cnt > capBytes / gran) { st.full++; return null; }
     const start = g * gran, len = Math.min(cnt * gran, size - start);
     const buf = new Uint8Array(cnt * gran);   // the last granule is zero-padded
     fetch(len === buf.length ? buf : buf.subarray(0, len), start);
@@ -57,7 +74,12 @@ export function diskCache({ data, index }, { size, gran = 256 * 1024, capBytes =
     idxEnd += cnt * 8; slots += cnt;
     st.fills++; st.fillBytes += len; if (cnt > 1) st.readAhead += cnt - 1;
     if ((sinceFlush += cnt * gran) > 256 * 2 ** 20) { sinceFlush = 0; data.flush(); index.flush(); }
-    return true;
+    if (maxMem) {
+      // Cache each filled granule in RAM (share the single backing buffer via subarray if cnt > 1, or keep slices)
+      const keep = Math.min(cnt, maxMem);
+      for (let i = 0; i < keep; i++) memPut(g + i, cnt === 1 ? buf : buf.slice(i * gran, (i + 1) * gran));
+    }
+    return buf.subarray(0, gran);
   }
 
   return {
@@ -68,15 +90,28 @@ export function diskCache({ data, index }, { size, gran = 256 * 1024, capBytes =
       lastEnd = end;
       for (let g = Math.floor(pos / gran); g * gran < end; g++) {
         const s = Math.max(pos, g * gran), e = Math.min(end, (g + 1) * gran);
+        const dst = u8.subarray(s - pos, e - pos), goff = s - g * gran, glen = e - s;
         if (slotOf[g] < 0) {
-          let done = false;
-          try { done = fill(g, fetch); } catch (err) { st.errors++; st.lastError = String(err); off = true; }   // quota or a lost handle: carry on uncached
-          if (!done) { fetch(u8.subarray(s - pos, e - pos), s); continue; }
-        } else st.hits++;
-        data.read(u8.subarray(s - pos, e - pos), { at: slotOf[g] * gran + (s - g * gran) });
+          let filled = null;
+          try { filled = fill(g, fetch); } catch (err) { st.errors++; st.lastError = String(err); off = true; }   // quota or a lost handle: carry on uncached
+          if (!filled) { fetch(dst, s); continue; }
+          dst.set(filled.subarray(goff, goff + glen));
+          continue;
+        }
+        st.hits++;
+        let cached = memGet(g);
+        if (cached) {
+          st.memHits++;
+          dst.set(cached.subarray(goff, goff + glen));
+        } else {
+          // Read only the requested slice from OPFS (avoids 64x read amplification on cold sub-granule hits);
+          // cache full granules in RAM only when OPFS returns the full granule.
+          const n = data.read(dst, { at: slotOf[g] * gran + goff });
+          if (maxMem && glen === gran && n === gran) memPut(g, dst.slice());
+        }
       }
     },
-    stats: () => ({ cacheGranHits: st.hits, cacheFills: st.fills, cacheFillBytes: st.fillBytes, cacheReadAhead: st.readAhead, cacheFull: st.full, cacheErrors: st.errors, cacheBytes: slots * gran, cacheRestored: st.restored ?? 0 }),
+    stats: () => ({ cacheGranHits: st.hits, cacheMemHits: st.memHits, cacheFills: st.fills, cacheFillBytes: st.fillBytes, cacheReadAhead: st.readAhead, cacheFull: st.full, cacheErrors: st.errors, cacheBytes: slots * gran, cacheRestored: st.restored ?? 0 }),
     flush() { try { data.flush(); index.flush(); } catch {} },
     close() { try { data.flush(); index.flush(); } catch {} try { data.close(); index.close(); } catch {} },
   };

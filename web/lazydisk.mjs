@@ -113,8 +113,29 @@ export function lazyDisk(source, { name = null, ro = false, persist = null, cach
     while (lo < hi) { const mid = (lo + hi) >> 1; if (rs[mid].sector + rs[mid].count <= s) lo = mid + 1; else hi = mid; }
     return lo;
   };
+  // In-memory chunk cache for uncached raw images (?cache=0 or OPFS unavailable): avoids a Chromium Blob IPC
+  // (FileReaderSync.readAsArrayBuffer) on every 4-16 KiB guest read. Disabled when OPFS diskCache handles caching.
+  const RAW_CHUNK = 256 * 1024;
+  const rawMax = Math.max(1, Math.floor((16 * 2 ** 20) / RAW_CHUNK));
+  const rawCache = new Map();
+  const readRawChunked = (u8, pos) => {
+    const end = pos + u8.length;
+    if (u8.length >= RAW_CHUNK) { u8.set(src.at(pos, u8.length)); return; }
+    for (let c = Math.floor(pos / RAW_CHUNK); c * RAW_CHUNK < end; c++) {
+      let d = rawCache.get(c);
+      if (d) { rawCache.delete(c); rawCache.set(c, d); st.cacheHits++; }
+      else {
+        const cs = c * RAW_CHUNK, cl = Math.min(RAW_CHUNK, size - cs);
+        d = src.at(cs, cl);
+        rawCache.set(c, d);
+        while (rawCache.size > rawMax) rawCache.delete(rawCache.keys().next().value);
+      }
+      const s = Math.max(pos, c * RAW_CHUNK), e = Math.min(end, (c + 1) * RAW_CHUNK);
+      u8.set(d.subarray(s - c * RAW_CHUNK, e - c * RAW_CHUNK), s - pos);
+    }
+  };
   function readBase(u8, pos) {
-    if (!udif) { u8.set(src.at(pos, u8.length)); return; }
+    if (!udif) { if (rc) u8.set(src.at(pos, u8.length)); else readRawChunked(u8, pos); return; }
     u8.fill(0);   // sectors no run covers read as zeros, like zero-fill runs
     const end = pos + u8.length;
     for (let i = findRun(Math.floor(pos / SECTOR)); i < udif.runs.length; i++) {
@@ -141,14 +162,16 @@ export function lazyDisk(source, { name = null, ro = false, persist = null, cach
   // new slot (and a new index record, the last record of a block wins), so the overlay as it was at the seal stays intact in the files'
   // first dataBytes / indexBytes. A snapshot names its seal; a resume cuts the files back to it (sealRevert). The seals live in `epoch`.
   const over = new Map();
-  let slots = 0, seals = [], sealSlots = 0;
+  let slots = 0, indexSize = 0, seals = [], sealSlots = 0;
   const loadIndex = (limit = Infinity) => {
     over.clear();
-    const n = Math.min(persist.index.getSize(), limit) / 8;
+    const sz = Math.min(persist.index.getSize(), limit);
+    const n = Math.floor(sz / 8);
     const idx = new Uint32Array(Math.max(1, n * 2));
     persist.index.read(new Uint8Array(idx.buffer, 0, n * 8), { at: 0 });
     for (let i = 0; i < n; i++) over.set(idx[2 * i], { slot: idx[2 * i + 1] });
     slots = persist.data.getSize() / BLOCK;
+    indexSize = n * 8;
   };
   const saveSeals = () => {
     if (!persist.epoch) return;
@@ -170,21 +193,6 @@ export function lazyDisk(source, { name = null, ro = false, persist = null, cach
     if (!o.data) { o.data = new Uint8Array(BLOCK); persist.data.read(o.data, { at: o.slot * BLOCK }); }
     return o.data;
   };
-  const overlayPut = (b, data) => {
-    let o = over.get(b);
-    if (!o) {
-      o = { data };
-      if (persist) {
-        o.slot = slots++;
-        persist.index.write(new Uint8Array(new Uint32Array([b, o.slot]).buffer), { at: persist.index.getSize() });
-      }
-      over.set(b, o);
-    } else if (persist && o.slot < sealSlots) {   // a sealed block: the new contents go to a slot of their own
-      o.slot = slots++;
-      persist.index.write(new Uint8Array(new Uint32Array([b, o.slot]).buffer), { at: persist.index.getSize() });
-    }
-    if (persist) persist.data.write(o.data, { at: o.slot * BLOCK });
-  };
 
   const dev = {
     size, ro, name: name || src.name, udif: !!udif,
@@ -205,13 +213,59 @@ export function lazyDisk(source, { name = null, ro = false, persist = null, cach
     },
     write(u8, pos) {
       st.writes++;
+      if (!u8.length) return 0;
       const t0 = performance.now();
-      for (let b = Math.floor(pos / BLOCK); b * BLOCK < pos + u8.length; b++) {
-        let o = overlayGet(b);
+      const b0 = Math.floor(pos / BLOCK), b1 = Math.floor((pos + u8.length - 1) / BLOCK);
+      // Fast path for multi-block writes: stage updates, batch contiguous OPFS data + index writes,
+      // and commit to `over`/`slots`/`indexSize` only after OPFS writes succeed.
+      const newIdx = persist ? [] : null;
+      const staged = [];
+      let nextSlots = slots;
+      let runSlot = -1, runBlocks = null;
+      const flushRun = () => {
+        if (!runBlocks || !runBlocks.length) return;
+        if (runBlocks.length === 1) persist.data.write(runBlocks[0], { at: runSlot * BLOCK });
+        else {
+          const cat = new Uint8Array(runBlocks.length * BLOCK);
+          for (let i = 0; i < runBlocks.length; i++) cat.set(runBlocks[i], i * BLOCK);
+          persist.data.write(cat, { at: runSlot * BLOCK });
+        }
+        runBlocks = null; runSlot = -1;
+      };
+      for (let b = b0; b <= b1; b++) {
+        let prev = overlayGet(b), o;
         const s = Math.max(pos, b * BLOCK), e = Math.min(pos + u8.length, (b + 1) * BLOCK);
-        if (!o) { o = new Uint8Array(BLOCK); if (e - s < BLOCK) readBaseC(o, b * BLOCK); }
+        if (!prev) { o = new Uint8Array(BLOCK); if (e - s < BLOCK) readBaseC(o, b * BLOCK); }
+        else o = persist ? prev.slice() : prev;
         o.set(u8.subarray(s - pos, e - pos), s - b * BLOCK);
-        overlayPut(b, o);
+        const existing = over.get(b);
+        let slot;
+        if (!existing) {
+          if (persist) { slot = nextSlots++; newIdx.push(b, slot); }
+        } else {
+          slot = existing.slot;
+          if (persist && slot < sealSlots) { slot = nextSlots++; newIdx.push(b, slot); }
+        }
+        staged.push([b, o, slot]);
+        if (persist) {
+          if (runBlocks && slot === runSlot + runBlocks.length) runBlocks.push(o);
+          else { flushRun(); runSlot = slot; runBlocks = [o]; }
+        }
+      }
+      if (persist) {
+        flushRun();
+        if (newIdx.length) {
+          const ent = new Uint32Array(newIdx);
+          persist.index.write(new Uint8Array(ent.buffer), { at: indexSize });
+          indexSize += ent.byteLength;
+        }
+        slots = nextSlots;
+      }
+      for (let i = 0; i < staged.length; i++) {
+        const [b, o, slot] = staged[i];
+        const existing = over.get(b);
+        if (!existing) over.set(b, persist ? { data: o, slot } : { data: o });
+        else { existing.data = o; if (persist) existing.slot = slot; }
       }
       st.writeMs += performance.now() - t0;
       return u8.length;
