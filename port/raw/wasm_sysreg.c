@@ -109,11 +109,15 @@ __xnu_wasm_wsr64(const char *reg, unsigned long long value)
 		return;
 	case R_DAIFCLR:
 		xnu_wasm_daif &= ~((value & 0xf) << 6);
-		unmasked();
+		if ((value & 0x3) && (xnu_wasm_daif & 0xc0) != 0xc0) {
+			unmasked();
+		}
 		return;
 	case R_DAIF:
 		xnu_wasm_daif = value & 0x3c0;
-		unmasked();
+		if ((xnu_wasm_daif & 0xc0) != 0xc0) {
+			unmasked();
+		}
 		return;
 	case R_PAN:
 		wasm_pan = value;   /* as the host kept it: MSR PAN, #imm writes 1, the register form bit 22 */

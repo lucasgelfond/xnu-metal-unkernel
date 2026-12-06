@@ -51,6 +51,7 @@ get_self(void)
 #define fence()          __atomic_thread_fence(__ATOMIC_SEQ_CST)
 #define wait32(p, v, ns) __builtin_wasm_memory_atomic_wait32((int *)(p), (int)(v), (ns))
 #define notify(p)        ((void)__builtin_wasm_memory_atomic_notify((int *)(p), 1))
+#define notify_all(p)    ((void)__builtin_wasm_memory_atomic_notify((int *)(p), -1))
 
 EXPORT void
 xnu_smp_init(smp_u32 ncpus)
@@ -194,17 +195,25 @@ locked(int waited)
 		ME->n_handoff++;
 		ME->t_gap += ME->t_acq - ((smp_u64)S->pad[0] | (smp_u64)S->pad[1] << 32);
 	}
+#else
+	(void)waited;
 #endif
-	S->lock_gen++;
-	if (S->last_owner == 1 + self && load(&S->waiters)) {
+	int same = (S->last_owner == 1 + self);
+	store(&S->lock_gen, S->lock_gen + 1);
+	if (load(&S->pad[2])) {
+		notify_all(&S->lock_gen);
+	}
+	if (same && load(&S->waiters)) {
 		S->in_a_row++;
 	} else {
 		S->last_owner = 1 + self;
 		S->in_a_row = 0;
 	}
 	ME->n_lock++;
-	for (smp_u32 i = 0; i < S->ctx_count; i++) {
-		*(smp_u64 *)(unsigned long)S->ctx_addr[i] = ME->ctx[i];
+	if (!same) {
+		for (smp_u32 i = 0; i < S->ctx_count; i++) {
+			*(smp_u64 *)(unsigned long)S->ctx_addr[i] = ME->ctx[i];
+		}
 	}
 }
 
@@ -229,9 +238,18 @@ xnu_smp_lock(void)
 	fuzz_point();
 	if (load(&S->waiters) && load(&S->last_owner) == 1 + self && load(&S->in_a_row) >= LOCK_IN_A_ROW) {
 		smp_u32 gen = load(&S->lock_gen);
+		add(&S->pad[2], 1);
 		for (smp_u32 i = 0; i < 5 && load(&S->waiters) && load(&S->lock_gen) == gen; i++) {
+			smp_u32 seen = load(&ME->irq);
+			if (seen & (XNU_SMP_KICK | XNU_SMP_RPC)) {
+				answer_unlocked(seen);
+			}
+			if (load(&S->lock_gen) != gen) {
+				break;
+			}
 			wait32(&S->lock_gen, gen, 20000);
 		}
+		add(&S->pad[2], -1);
 	}
 	for (smp_u32 i = 0; i < 20; i++) {
 		if (load(&S->lock) == 0 && try_lock()) {
@@ -245,6 +263,14 @@ xnu_smp_lock(void)
 			locked(1);
 			ME->t_lock += xnu_smp_now() - t0;
 			return;
+		}
+		if ((i & 31) == 0) {
+			smp_u32 seen = load(&ME->irq);
+			if (seen & XNU_SMP_RPC) {
+				answer_unlocked(seen);
+			} else if (seen & XNU_SMP_STOP) {
+				xnu_smp_stopped();
+			}
 		}
 	}
 	add(&S->waiters, 1);
@@ -319,9 +345,11 @@ xnu_smp_spin_yield(void)
 	}
 	xnu_smp_unlock();
 	if (load(&S->waiters)) {
+		add(&S->pad[2], 1);
 		for (smp_u32 i = 0; i < 20 && load(&S->lock_gen) == gen; i++) {
-			wait32(&S->lock_gen, gen, 20000);       /* nobody notifies it: a bounded pause */
+			wait32(&S->lock_gen, gen, 20000);
 		}
+		add(&S->pad[2], -1);
 	} else {
 		wait32(&S->waiters, 0, 20000);
 	}
@@ -451,6 +479,9 @@ answer_flush(void)
 	}
 	ME->n_flush_done++;
 	store(&ME->flush_ack, req);
+	if (load(&ME->pad0)) {
+		notify(&ME->flush_ack);
+	}
 }
 
 static smp_u32
@@ -517,6 +548,9 @@ xnu_smp_set_root(smp_u64 root)
 	store(&ME->root, root);
 	/* the kw_set_pgd that follows (no user code before it) drops every translation: what was asked so far is done */
 	store(&ME->flush_ack, load(&ME->flush_req));
+	if (load(&ME->pad0)) {
+		notify(&ME->flush_ack);
+	}
 }
 
 EXPORT void
@@ -570,7 +604,11 @@ xnu_smp_shootdown(smp_u64 root, smp_u64 start, smp_u64 end)
 				xnu_smp_stopped();
 			}
 			if (n > 2000) {
-				wait32(&p->flush_ack, mine[c] - 1, 50000);
+				store(&p->pad0, 1);
+				if (load(&p->in_user) && load(&p->flush_ack) != mine[c]) {
+					wait32(&p->flush_ack, mine[c] - 1, 50000);
+				}
+				store(&p->pad0, 0);
 			}
 		}
 	}
