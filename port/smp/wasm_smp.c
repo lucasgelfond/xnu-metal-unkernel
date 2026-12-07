@@ -69,12 +69,19 @@ void xnu_wasm_secondary_start(uint32_t cpu);
 /* ---- xnu_smp.c's hooks ---- */
 
 extern void xnu_wasm_kw_flush_range_self(uint64_t start, uint64_t end);         /* wasm_user.c */
+extern void xnu_wasm_kw_flush_range_pgd_self(uint64_t root, uint64_t start, uint64_t end);
 extern void xnu_wasm_kw_flush_all_self(void);
 
 void
 xnu_smp_flush_range(smp_u64 start, smp_u64 end)
 {
 	xnu_wasm_kw_flush_range_self(start, end);
+}
+
+void
+xnu_smp_flush_range_pgd(smp_u64 root, smp_u64 start, smp_u64 end)
+{
+	xnu_wasm_kw_flush_range_pgd_self(root, start, end);
 }
 
 void

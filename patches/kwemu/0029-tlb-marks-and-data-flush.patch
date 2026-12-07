@@ -1,0 +1,243 @@
+From: Thalles <thalles@local>
+Subject: [PATCH] kwemu: larger TLBs, 4-way code marks, and data/keep TLB flush hooks
+
+---
+diff --git a/src/a64/run.zig b/src/a64/run.zig
+index 4d3981e..c4e7af2 100644
+--- a/src/a64/run.zig
++++ b/src/a64/run.zig
+@@ -131,6 +131,8 @@ pub fn exportAbi() void {
+     @export(&kw_set_pgd, .{ .name = "kw_set_pgd" });
+     @export(&kw_flush_tlb_all, .{ .name = "kw_flush_tlb_all" });
+     @export(&kw_flush_tlb_range, .{ .name = "kw_flush_tlb_range" });
++    @export(&kw_flush_tlb_data, .{ .name = "kw_flush_tlb_data" });
++    @export(&kw_flush_tlb_range_keep, .{ .name = "kw_flush_tlb_range_keep" });
+     @export(&kw_clear_reservation, .{ .name = "kw_clear_reservation" });
+     @export(&kw_code_changed, .{ .name = "kw_code_changed" });
+     @export(&kw_abi_version, .{ .name = "kw_abi_version" });
+@@ -209,6 +211,12 @@ fn kw_flush_tlb_all(cpu: *Cpu) callconv(.c) void {
+ fn kw_flush_tlb_range(cpu: *Cpu, start: u64, end: u64) callconv(.c) void {
+     cpu.flushRange(start, end);
+ }
++fn kw_flush_tlb_data(cpu: *Cpu, start: u64, end: u64) callconv(.c) void {
++    cpu.flushDataRange(start, end);
++}
++fn kw_flush_tlb_range_keep(cpu: *Cpu, start: u64, end: u64) callconv(.c) void {
++    cpu.flushRangeKeep(start, end);
++}
+ /// The kernel changed something executable that no kw_flush_tlb_* of a CPU tells it about (kw_emu.h): any CPU may
+ /// call it, on no kw_cpu.
+ fn kw_code_changed() callconv(.c) void {
+diff --git a/src/emu/kwemu.zig b/src/emu/kwemu.zig
+index 5e0c6d8..55222bf 100644
+--- a/src/emu/kwemu.zig
++++ b/src/emu/kwemu.zig
+@@ -46,11 +46,11 @@ const page_shift = 12;
+ const page_size: u64 = 1 << page_shift;
+ const page_mask: u64 = page_size - 1;
+ /// Exec TLB sets.
+-const tlb_bits = 8;
++const tlb_bits = bySize(usize, .{ 8, 10, 10, 10 });
+ pub const tlb_n = 1 << tlb_bits;
+ /// Data TLB entries (read and write each). The JIT derives its index mask
+ /// from the array length.
+-const dtlb_bits = 10;
++const dtlb_bits = bySize(usize, .{ 10, 12, 12, 13 });
+ const dtlb_n = 1 << dtlb_bits;
+ const invalid_tag = std.math.maxInt(u64);
+ /// Write-TLB tag flag: the page holds decoded code, so stores must take the
+@@ -140,7 +140,9 @@ const ten_renumber: u32 = 0xf000_0000;
+ /// reset: its pc, host and compile countdown stay (a re-decode of the same
+ /// pc and host takes the countdown over), and it is never revalidated.
+ pub const op_gone: u32 = std.math.maxInt(u32);
+-const nmarks = 4096;
++const nmarks = bySize(usize, .{ 4096, 16384, 32768, 65536 });
++const mark_ways = 4;
++const nmark_sets = nmarks / mark_ways;
+ const no_tgen = std.math.maxInt(u64);
+ const mark_wild = std.math.maxInt(u64);
+ 
+@@ -455,6 +457,52 @@ pub const Cpu = extern struct {
+         if (code) self.codeChanged();
+     }
+ 
++    /// Data-only TLB flush: no executable mappings in [start, end), so tlb_x,
++    /// chain_gen and code_epoch stay intact.
++    pub fn flushDataRange(self: *Cpu, start: u64, end: u64) void {
++        if (end <= start) return;
++        const first = start >> page_shift;
++        const last = (end - 1) >> page_shift;
++        if (last - first >= dtlb_n) {
++            inline for (.{ &self.priv.tlb_r, &self.priv.tlb_w }) |tlb| {
++                const p: [*]volatile Tlb = tlb;
++                for (0..dtlb_n) |i| p[i].tag = invalid_tag;
++            }
++            return;
++        }
++        var vpn = first;
++        while (true) : (vpn += 1) {
++            const d: usize = @intCast(vpn & (dtlb_n - 1));
++            if (self.priv.tlb_r[d].tag == vpn) self.priv.tlb_r[d].tag = invalid_tag;
++            if (self.priv.tlb_w[d].tag & ~code_flag == vpn) self.priv.tlb_w[d].tag = invalid_tag;
++            if (vpn == last) break;
++        }
++    }
++
++    /// Mapping-only TLB flush (VA->PA changed, physical frame bytes unchanged):
++    /// clears tlb_r/tlb_w/tlb_x and bumps chain_gen without bumping code_epoch.
++    pub fn flushRangeKeep(self: *Cpu, start: u64, end: u64) void {
++        if (end <= start) return;
++        const first = start >> page_shift;
++        const last = (end - 1) >> page_shift;
++        if (last - first >= tlb_n) return self.flushAllKeep();
++        var vpn = first;
++        while (true) : (vpn += 1) {
++            const i: usize = @intCast(vpn & (tlb_n - 1));
++            const d: usize = @intCast(vpn & (dtlb_n - 1));
++            if (self.priv.tlb_r[d].tag == vpn) self.priv.tlb_r[d].tag = invalid_tag;
++            if (self.priv.tlb_w[d].tag & ~code_flag == vpn) self.priv.tlb_w[d].tag = invalid_tag;
++            for (self.priv.tlb_x[2 * i ..][0..2]) |*x| {
++                if (x.tag == vpn) {
++                    x.tag = invalid_tag;
++                    x.gen = 0;
++                }
++            }
++            if (vpn == last) break;
++        }
++        self.chainStale();
++    }
++
+     /// Retire every exec-TLB generation: each block is revalidated (same
+     /// pc, host address and raw bits) before it runs again. Decoded code
+     /// stays in the arena, so blocks that did not change cost one compare
+@@ -701,14 +749,23 @@ pub const Cpu = extern struct {
+ 
+     // ---- decoded-code tracking ------------------------------------------------
+ 
+-    inline fn markSlot(self: *Cpu, host_page: u64) *Mark {
+-        return &self.priv.marks[@intCast((host_page >> page_shift) & (nmarks - 1))];
++    inline fn markSetIdx(host_page: u64) usize {
++        const p = host_page >> page_shift;
++        return @intCast((p ^ (p >> 13)) & (nmark_sets - 1));
++    }
++
++    inline fn markSet(self: *Cpu, host_page: u64) *[mark_ways]Mark {
++        const base = markSetIdx(host_page) * mark_ways;
++        return self.priv.marks[base..][0..mark_ways];
+     }
+ 
+     fn isMarked(self: *Cpu, host: u64) bool {
+         const page = host & ~page_mask;
+-        const m = self.markSlot(page);
+-        return m.mask != 0 and (m.key == page | 1 or m.key == mark_wild);
++        const key = page | 1;
++        for (self.markSet(page)) |m| {
++            if (m.mask != 0 and (m.key == key or m.key == mark_wild)) return true;
++        }
++        return false;
+     }
+ 
+     /// Record that `mask` chunks of `page` hold decoded code.
+@@ -720,13 +777,13 @@ pub const Cpu = extern struct {
+                 if (e.tag != invalid_tag and e.tag & code_flag == 0 and (e.tag << page_shift) +% e.add == page)
+                     e.tag |= code_flag;
+             },
+-            // The slot became wild, or a wild slot got its first bits:
+-            // every page that hashes to it counts as marked now (isMarked),
++            // The set overflowed into a wild way, or a wild way got its first bits:
++            // every page that hashes to this set counts as marked now (isMarked),
+             // so flag all their entries.
+             .slot => {
+-                const idx = (page >> page_shift) & (nmarks - 1);
++                const idx = markSetIdx(page);
+                 for (&self.priv.tlb_w) |*e| {
+-                    if (e.tag != invalid_tag and e.tag & code_flag == 0 and ((((e.tag << page_shift) +% e.add) >> page_shift) & (nmarks - 1)) == idx)
++                    if (e.tag != invalid_tag and e.tag & code_flag == 0 and markSetIdx((e.tag << page_shift) +% e.add) == idx)
+                         e.tag |= code_flag;
+                 }
+             },
+@@ -735,34 +792,32 @@ pub const Cpu = extern struct {
+ 
+     const Scan = enum { none, page, slot };
+ 
+-    /// The mark part of `markCode`: which write-TLB entries need the flag
+-    /// now. A slot keyed by one page flags that page's entries when its
+-    /// first bits are set (later fills check `isMarked`; a store clears an
+-    /// entry's flag only when the slot has no marked chunk left), so more
+-    /// chunks of a marked page need no scan. A wild slot (two pages or more
+-    /// share it) marks every page that hashes to it while its mask is not
+-    /// 0: when it becomes wild, or gets bits again after a store cleared
+-    /// them all, the entries of all those pages are flagged once; after
+-    /// that every fill and every entry of them is flagged already. (Before
+-    /// 2026-11-18 every mark of a wild slot scanned: about 300K scans of
+-    /// the 1024 entries per `npm --version`.)
+     fn markChunks(self: *Cpu, page: u64, mask: u64) Scan {
+-        const m = self.markSlot(page);
++        const set = self.markSet(page);
+         const key = page | 1;
+-        const was = m.mask;
+-        if (m.key == key) {
+-            m.mask |= mask;
+-            return if (was == 0) .page else .none;
++        var empty: ?*Mark = null;
++        var wild: ?*Mark = null;
++        for (set) |*m| {
++            if (m.key == key) {
++                const was = m.mask;
++                m.mask |= mask;
++                return if (was == 0) .page else .none;
++            }
++            if (m.key == mark_wild) wild = m;
++            if (empty == null and (m.key == 0 or m.mask == 0)) empty = m;
+         }
+-        if (m.key == mark_wild) {
++        if (wild) |m| {
++            const was = m.mask;
+             m.mask |= mask;
+             return if (was == 0) .slot else .none;
+         }
+-        if (m.key == 0 or was == 0) {
++        if (empty) |m| {
+             m.key = key;
+             m.mask = mask;
+             return .page;
+         }
++        // All ways occupied by distinct pages: turn the last way wild.
++        const m = &set[mark_ways - 1];
+         m.key = mark_wild;
+         m.mask |= mask;
+         return .slot;
+@@ -773,19 +828,23 @@ pub const Cpu = extern struct {
+     /// still holds marked code.
+     noinline fn codeStore(self: *Cpu, host: u64, len: u64) bool {
+         const page = host & ~page_mask;
+-        const m = self.markSlot(page);
+-        if (m.key != page | 1 and m.key != mark_wild) return false;
++        const key = page | 1;
+         const bits = chunkMask(host & page_mask, len);
+-        if (m.mask & bits != 0) {
+-            m.mask &= ~bits;
+-            self.codeChanged();
+-            for (&self.priv.tlb_x) |*e| {
+-                if (e.gen != 0 and (m.key == mark_wild or (e.tag << page_shift) +% e.add == page))
+-                    e.gen = self.newGen();
++        var still = false;
++        for (self.markSet(page)) |*m| {
++            if (m.key != key and m.key != mark_wild) continue;
++            if (m.mask & bits != 0) {
++                m.mask &= ~bits;
++                self.codeChanged();
++                for (&self.priv.tlb_x) |*e| {
++                    if (e.gen != 0 and (m.key == mark_wild or (e.tag << page_shift) +% e.add == page))
++                        e.gen = self.newGen();
++                }
++                self.priv.smc = 1;
+             }
+-            self.priv.smc = 1;
++            if (m.mask != 0) still = true;
+         }
+-        return m.mask != 0;
++        return still;
+     }
+ 
+     /// Drop every decoded block and all compiled code (kw_cpu_init,

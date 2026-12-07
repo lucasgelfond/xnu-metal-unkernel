@@ -65,22 +65,25 @@ EMU=$(python3 "$ROOT/tools/xnu-link/export_addr.py" "$OUT/xnu-noasync.wasm" xnu_
 # (no --stack-first: that put kwemu's stack at 0..256 KiB of the shared memory,
 # over the kernel's read-only data; kwemu_layout.py fails the build if it happens)
 zig wasm-ld -mwasm64 --no-entry --import-memory --global-base="$EMU" -z stack-size=262144 --export-table --export=__data_end \
-  $(for f in kw_cpu_init kw_run kw_set_pgd kw_flush_tlb_all kw_flush_tlb_range kw_clear_reservation \
+  $(for f in kw_cpu_init kw_run kw_set_pgd kw_flush_tlb_all kw_flush_tlb_range kw_clear_reservation kw_code_changed \
       kw_abi_version kw_set_pac_keys kw_set_tpidrro kw_set_counter kw_set_isa kw_isa_supported kw_host_reset; do echo "--export=$f"; done) \
-  --export-if-defined=kw_debug_stats --export-if-defined=kw_debug_counts --export-if-defined=kw_debug_cpu_of_jit_buf --export-if-defined=kw_flush_tlb_range_pgd \
+  --export-if-defined=kw_debug_stats --export-if-defined=kw_debug_counts --export-if-defined=kw_debug_cpu_of_jit_buf --export-if-defined=kw_flush_tlb_range_pgd --export-if-defined=kw_flush_tlb_data_pgd --export-if-defined=kw_flush_tlb_range_keep_pgd --export-if-defined=kw_flush_tlb_data --export-if-defined=kw_flush_tlb_range_keep \
+  $(for f in kw_aot_area kw_aot_config kw_aot_snapshot kw_aot_reset kw_aot_link kw_aot_register kw_aot_peek kw_aot_counters kw_aot_ready kw_aot_build kw_aot_reuse kw_aot_translate kw_aot_hbs kw_aot_seen_at; do echo "--export-if-defined=$f"; done) \
   "$KWEMU_O" -o "$OUT/kwemu64.wasm"
 case "$KWEMU_O" in
   *-jit.o) cp "$OUT/kwemu64.wasm" "$OUT/kwemu.wasm" ;;
   *) python3 "$ROOT/tools/xnu-link/table32.py" "$OUT/kwemu64.wasm" "$OUT/kwemu.wasm" > /dev/null ;;
 esac
 python3 "$ROOT/tools/xnu-link/kwemu_layout.py" "$OUT/xnu-noasync.wasm" "$OUT/kwemu.wasm"
-# XNU_SHARED_MIB=8192 (the kernel's VA top; docs/smp-plan-2.md S0): the same kernel and kwemu on a shared memory, in $OUT/shared
+# XNU_SHARED_MIB=8192 (the kernel's VA top; docs/smp-plan-2.md S0): the same kernel and kwemu on a shared memory, in $OUT/shared.
+# Reserve +1024 MiB of virtual headroom above the VA top so multi-CPU AOT registries (host/aot.mjs) can mem.grow().
 if [ -n "${XNU_SHARED_MIB:-}" ]; then
+  SHARED_MAX_MIB=$((XNU_SHARED_MIB + 1024))
   mkdir -p "$OUT/shared"
-  node "$ROOT/tools/xnu-link/shared_memory.mjs" primary "$OUT/xnu.wasm" "$OUT/shared/xnu.wasm" --max-mib "$XNU_SHARED_MIB"
-  node "$ROOT/tools/xnu-link/shared_memory.mjs" secondary "$OUT/xnu.wasm" "$OUT/shared/xnu-cpu.wasm" --max-mib "$XNU_SHARED_MIB"
-  node "$ROOT/tools/xnu-link/shared_memory.mjs" import "$OUT/kwemu.wasm" "$OUT/shared/kwemu.wasm" --max-mib "$XNU_SHARED_MIB"
-  node "$ROOT/tools/xnu-link/shared_memory.mjs" import-nodata "$OUT/kwemu.wasm" "$OUT/shared/kwemu-cpu.wasm" --max-mib "$XNU_SHARED_MIB"
+  node "$ROOT/tools/xnu-link/shared_memory.mjs" primary "$OUT/xnu.wasm" "$OUT/shared/xnu.wasm" --max-mib "$SHARED_MAX_MIB"
+  node "$ROOT/tools/xnu-link/shared_memory.mjs" secondary "$OUT/xnu.wasm" "$OUT/shared/xnu-cpu.wasm" --max-mib "$SHARED_MAX_MIB"
+  node "$ROOT/tools/xnu-link/shared_memory.mjs" import "$OUT/kwemu.wasm" "$OUT/shared/kwemu.wasm" --max-mib "$SHARED_MAX_MIB"
+  node "$ROOT/tools/xnu-link/shared_memory.mjs" import-nodata "$OUT/kwemu.wasm" "$OUT/shared/kwemu-cpu.wasm" --max-mib "$SHARED_MAX_MIB"
 fi
 t3=$(date +%s); echo "[iter] compile $((t1-t0))s link $((t2-t1))s asyncify $((t3-t2))s"
 node "$ROOT/tools/xnu-node/run.mjs" "$OUT/xnu.wasm" --boot ${XNU_RAMDISK:+--ramdisk "$XNU_RAMDISK"} ${XNU_DISK:+--disk "$XNU_DISK"}

@@ -17,13 +17,33 @@
 // input(): the console's next input byte, or -1 (polled by XNU's serial
 // driver, pexpert/arm/pe_serial.c wasm_serial_*).
 import { makeSysregs } from './sysregs.mjs';
-import { funcSigs, SIG_CODES } from './wasmsig.mjs';
+import { funcSigCodes } from './wasmsig.mjs';
 import { CPU0, CPU_SIZE, C } from './smp/layout.mjs';
+import { createWasmSha256 } from './sha256-wasm.mjs';
 
 class Unimplemented extends Error {}
 // the guest halted (xnu_host.halt): ends the run cleanly, not an error
 class GuestHalt extends Error {}
 class FiberRestart { constructor(to) { this.to = to; } }
+
+// Native one-shot SHA-256 in Node (ARMv8/x86 hardware SHA via OpenSSL) or standalone SIMD128 sha256.wasm in browsers.
+let hostSha256 = undefined;
+async function initHostSha256(env = {}) {
+  if (env.XNU_HOST_SHA256 === '0') return null;
+  if (env.XNU_HOST_SHA256 === 'wasm') return createWasmSha256();
+  if (hostSha256 !== undefined) return hostSha256;
+  hostSha256 = null;
+  if (typeof globalThis.process?.versions?.node === 'string' && typeof globalThis.WorkerGlobalScope === 'undefined') {
+    try {
+      const mod = 'node:crypto';
+      const c = await import(mod);
+      if (typeof c.hash === 'function') hostSha256 = (u8) => c.hash('sha256', u8, 'buffer');
+      else if (typeof c.createHash === 'function') hostSha256 = (u8) => c.createHash('sha256').update(u8).digest();
+    } catch {}
+  }
+  if (!hostSha256) hostSha256 = createWasmSha256();
+  return hostSha256;
+}
 
 // The first HFS+ partition of a GPT disk (hdiutil UDRW/raw images), else the
 // whole device.
@@ -73,19 +93,24 @@ export function hfsVolume(raw, name, print) {
 // to max 16-byte records (web/main.mjs documents them), return how many
 // gpu: the host GPU for the guest's Metal (host/gpu.mjs createGpu): { submit(haddr, len, arena, seq) } (BigInts);
 // it replays asynchronously, so the boot loop yields to the event loop as with net
-export async function createKernel({ kernel, kwemu = null, ramdisk = null, disk = null, env = {}, print, input = null, net = null, sleep = null, fb = null, planes = null, events = null, gpu = null, memoryLimitMiB = 0, smp: smpOpt = null }) {
+export async function createKernel({ kernel, kwemu = null, kwTag = null, kernelSigs = null, ramdisk = null, disk = null, env = {}, print, input = null, net = null, sleep = null, fb = null, planes = null, events = null, gpu = null, memoryLimitMiB = 0, smp: smpOpt = null }) {
+  const sha256Fn = await initHostSha256(env);
   const log = (s) => print(s + '\n');
   let mem, ex;
+  let _buf = null, _u8 = null, _dv = null;
+  const memU8 = () => (_buf === mem.buffer ? _u8 : (_buf = mem.buffer, _u8 = new Uint8Array(_buf), _dv = new DataView(_buf), _u8));
+  const memDV = () => (_buf === mem.buffer ? _dv : (_buf = mem.buffer, _u8 = new Uint8Array(_buf), _dv = new DataView(_buf), _dv));
   const dec0 = new TextDecoder();
   // a shared kernel memory (tools/xnu-link/shared_memory.mjs): browsers refuse views of it in TextDecoder and
   // getRandomValues, so those get a copy; with a memory of its own nothing is copied
   const own = (u8) => (u8.buffer instanceof ArrayBuffer ? u8 : u8.slice());
   const dec = { decode: (u8) => dec0.decode(own(u8)) };
   const cstr = (p) => {
-    const u8 = new Uint8Array(mem.buffer);
-    let e = Number(p);
+    const u8 = memU8();
+    const start = Number(p);
+    let e = start;
     while (u8[e]) e++;
-    return dec.decode(u8.subarray(Number(p), e));
+    return dec.decode(u8.subarray(start, e));
   };
   // system register names arrive as pointers to string literals: decode once
   const names = new Map();
@@ -106,7 +131,9 @@ export async function createKernel({ kernel, kwemu = null, ramdisk = null, disk 
   }
   const blockedAt = new Map();
   let tsLineStart = true;
-  let sigs = null;
+  if (kernel instanceof WebAssembly.Module && !kernelSigs) throw new Error('createKernel: kernelSigs is required when kernel is a precompiled WebAssembly.Module');
+  let sigCodes = kernelSigs;
+  let diskScratch = null;
   // XNU_SEED=n: the kernel's entropy comes from a seeded generator, so that a boot can be repeated; else from crypto (the default:
   // the guest's keys, ids and stack layouts are made of it). sfc32, seeded by splitmix32; its state is kept with a snapshot.
   if (env.XNU_SEED && !Number.isFinite(Number(env.XNU_SEED))) throw new Error(`XNU_SEED=${env.XNU_SEED}: not a number`);
@@ -157,6 +184,7 @@ export async function createKernel({ kernel, kwemu = null, ramdisk = null, disk 
     // caller (port/raw/wasm_sysreg.c) then takes it (wasm_intr.c)
     wsr64(regPtr, v) { sysregs.write(regName(regPtr), v); return sysregs.pending() ? 1 : 0; },
     intr_pending() { if (resumeWork) runResumeWork(); return sysregs.pending(); },
+    user_budget_check() { return resumeWork ? -1n : sysregs.userBudgetCheck(); },
     ramdisk_size() { return BigInt(ramdisk ? ramdisk.length : 0); },
     ramdisk_read(dst, off, len) {
       view(dst, len).set(ramdisk.subarray(Number(off), Number(off) + Number(len)));
@@ -172,6 +200,43 @@ export async function createKernel({ kernel, kwemu = null, ramdisk = null, disk 
       if (!disk || disk.ro || off + len > BigInt(disk.size)) return 1;
       const b = view(src, len);
       return disk.write(b, Number(off)) === b.length ? 0 : 1;
+    },
+    // Scatter-gather UPL paging I/O (port/bsd-wasm/wasm_disk.c): one host disk call for up to 1 MiB of scattered pages.
+    disk_readv(iovPtr, count, off, total) {
+      const n = Number(total);
+      if (!disk || count < 0 || n < 0 || off + total > BigInt(disk.size)) return 1;
+      const dv = memDV(), u8 = memU8(), base = Number(iovPtr);
+      let sum = 0;
+      for (let i = 0; i < count; i++) sum += Number(dv.getBigUint64(base + i * 16 + 8, true));
+      if (sum !== n) return 1;
+      if (!diskScratch || diskScratch.length < n) diskScratch = new Uint8Array(Math.max(n, 262144));
+      const tmp = diskScratch.subarray(0, n);
+      if (disk.read(tmp, Number(off)) !== n) return 1;
+      let at = 0;
+      for (let i = 0; i < count; i++) {
+        const addr = Number(dv.getBigUint64(base + i * 16, true));
+        const len = Number(dv.getBigUint64(base + i * 16 + 8, true));
+        u8.set(tmp.subarray(at, at + len), addr);
+        at += len;
+      }
+      return at === n ? 0 : 1;
+    },
+    disk_writev(iovPtr, count, off, total) {
+      const n = Number(total);
+      if (!disk || disk.ro || count < 0 || n < 0 || off + total > BigInt(disk.size)) return 1;
+      if (!diskScratch || diskScratch.length < n) diskScratch = new Uint8Array(Math.max(n, 262144));
+      const tmp = diskScratch.subarray(0, n);
+      const dv = memDV(), u8 = memU8(), base = Number(iovPtr);
+      let at = 0;
+      for (let i = 0; i < count; i++) {
+        const addr = Number(dv.getBigUint64(base + i * 16, true));
+        const len = Number(dv.getBigUint64(base + i * 16 + 8, true));
+        if (at + len > n) return 1;
+        tmp.set(u8.subarray(addr, addr + len), at);
+        at += len;
+      }
+      if (at !== n) return 1;
+      return disk.write(tmp, Number(off)) === n ? 0 : 1;
     },
     irq_set(level) { sysregs.setIrq(level); return sysregs.pending() ? 1 : 0; },
     console_write(buf, len) {
@@ -237,17 +302,17 @@ export async function createKernel({ kernel, kwemu = null, ramdisk = null, disk 
       // XNU_DEBUG_BLOCKS=regex: remember where each fiber last blocked; at the end,
       // print the wasm stacks that match (e.g. posix_spawn) to see where threads wait
       if (env.XNU_DEBUG_BLOCKS) blockedAt.set(from, String(new Error().stack));
-      new DataView(mem.buffer).setBigUint64(Number(from) + 16, ex.__stack_pointer.value, true);
+      memDV().setBigUint64(Number(from) + 16, ex.__stack_pointer.value, true);
       fiberPending = to;
       ex.asyncify_start_unwind(from);
     },
     fiber_restart(to) { throw new FiberRestart(to); },
     // Signature class of the function behind a C function pointer (a table index).
     fn_sig(idx) {
-      sigs ??= funcSigs(kernel);
+      sigCodes ??= funcSigCodes(kernel);
       const f = ex.__indirect_function_table.get(Number(idx));
       if (!f) return 0;
-      return SIG_CODES[sigs[Number(f.name)]] ?? 0;
+      return sigCodes[Number(f.name)] ?? 0;
     },
     // entropy: crypto's (65,536 bytes a call at most), or with XNU_SEED a seeded generator. It was a 32-bit generator
     // multiplied in doubles until 2026-12-01: a loop of 419 bytes after 15,177, so equal uuids (NECP's trees), flow ids and keys
@@ -259,6 +324,13 @@ export async function createKernel({ kernel, kwemu = null, ramdisk = null, disk 
         crypto.getRandomValues(r);
         if (r !== part) part.set(r);
       }
+    },
+    // Native one-shot SHA-256 for code-signature page validation (port/osfmk-wasm/wasm_crypto.c): node:crypto in Node, SIMD128 sha256.wasm in browsers.
+    sha256(dataPtr, len, outPtr) {
+      if (!sha256Fn) return 0;
+      const d = sha256Fn(view(dataPtr, len));
+      memU8().set(d, Number(outPtr));
+      return 1;
     },
     user_set_root(root) { if (env.XNU_TRACE_MMU) log(`[mmu] root 0x${root.toString(16)}`); },
     user_tlb_flush(root, s, e) { if (env.XNU_TRACE_MMU) log(`[mmu] flush 0x${root.toString(16)} [0x${s.toString(16)}, 0x${e.toString(16)})`); },
@@ -282,11 +354,17 @@ export async function createKernel({ kernel, kwemu = null, ramdisk = null, disk 
   };
   if (smp) smp.hook(host, { sysregs, realtime, GuestHalt });
   let kw = null, aot = null;
-  const KW_FNS = ['kw_cpu_init', 'kw_run', 'kw_set_pgd', 'kw_flush_tlb_all', 'kw_flush_tlb_range', 'kw_flush_tlb_range_pgd',
-    'kw_clear_reservation', 'kw_abi_version', 'kw_set_pac_keys', 'kw_set_tpidrro', 'kw_set_counter', 'kw_set_isa', 'kw_isa_supported'];
+  const KW_FNS = ['kw_cpu_init', 'kw_run', 'kw_set_pgd', 'kw_flush_tlb_all', 'kw_flush_tlb_range', 'kw_flush_tlb_data', 'kw_flush_tlb_range_keep', 'kw_flush_tlb_range_pgd', 'kw_flush_tlb_data_pgd', 'kw_flush_tlb_range_keep_pgd',
+    'kw_clear_reservation', 'kw_code_changed', 'kw_abi_version', 'kw_set_pac_keys', 'kw_set_tpidrro', 'kw_set_counter', 'kw_set_isa', 'kw_isa_supported'];
   const kwImports = Object.fromEntries(KW_FNS.map((n) => [n, (...a) => {
     if (!kw) throw new Error(`kwemu not loaded (${n})`);
-    return kw.exports[n](...a);
+    const fn = kw.exports[n];
+    if (fn) return fn(...a);
+    if (n === 'kw_flush_tlb_data' || n === 'kw_flush_tlb_range_keep') return kw.exports.kw_flush_tlb_range(...a);
+    if (n === 'kw_flush_tlb_range_pgd' || n === 'kw_flush_tlb_data_pgd' || n === 'kw_flush_tlb_range_keep_pgd') {
+      return kw.exports.kw_flush_tlb_range(a[0], a[2], a[3]);
+    }
+    throw new Error(`kwemu does not export ${n}`);
   }]));
   // after each kw_run: background compile's turn (host/aot.mjs: snapshots out, finished modules in)
   { const run0 = kwImports.kw_run; kwImports.kw_run = (...a) => { const r = run0(...a); if (aot) aot.afterRun(); return r; }; }
@@ -320,7 +398,13 @@ export async function createKernel({ kernel, kwemu = null, ramdisk = null, disk 
     };
   }
   if (smp) smp.timeRuns(kwImports, env);
-  ({ exports: ex } = (await WebAssembly.instantiate(kernel, { xnu_host: host, kwemu: kwImports, ...(smp?.imports ?? {}) })).instance);
+  // Compile primary kernel, primary kwemu, and secondary-CPU modules concurrently.
+  const [kernelMod, kwMod] = await Promise.all([
+    kernel instanceof WebAssembly.Module ? kernel : WebAssembly.compile(kernel),
+    kwemu ? (kwemu instanceof WebAssembly.Module ? kwemu : WebAssembly.compile(kwemu)) : null,
+    smp?.precompile?.(),
+  ]);
+  ({ exports: ex } = await WebAssembly.instantiate(kernelMod, { xnu_host: host, kwemu: kwImports, ...(smp?.imports ?? {}) }));
   mem = ex.memory;
   smp?.attach(mem);
   // a 32-bit memory (the memory64-lowered kernel) takes page counts as Numbers: grow(0n) throws
@@ -408,15 +492,24 @@ export async function createKernel({ kernel, kwemu = null, ramdisk = null, disk 
     kwTable.set(i, inst.exports.f);
     return inst;
   }
-  if (kwemu) {
+  let resolvedKwTag = kwTag;
+  if (!resolvedKwTag && kwemu && !(kwemu instanceof WebAssembly.Module)) {
+    const b = kwemu instanceof Uint8Array ? kwemu : ArrayBuffer.isView(kwemu) ? new Uint8Array(kwemu.buffer, kwemu.byteOffset, kwemu.byteLength) : new Uint8Array(kwemu);
+    let h = 2166136261 >>> 0;
+    for (let i = 0; i < b.length; i++) h = Math.imul(h ^ b[i], 16777619) >>> 0;
+    resolvedKwTag = h.toString(16);
+  }
+  if (kwMod) {
     // whole-function compile in the background (host/aot.mjs), when this kwemu has it (-Dkwemu-aot)
-    const kwMod = kwemu instanceof WebAssembly.Module ? kwemu : await WebAssembly.compile(kwemu);
     if (WebAssembly.Module.imports(kwMod).some((i) => i.name === 'kw_host_aot_want')) {
       const { createAot } = await import('./aot.mjs');
-      aot = createAot({ env, log, kwemuBytes: kwMod, caps: () => jitImports.kw_host_jit_caps(), worker: aotWorker, smp });
+      aot = createAot({ env, log, kwemuBytes: kwMod, kwTag: resolvedKwTag, caps: () => jitImports.kw_host_jit_caps(), worker: aotWorker, smp });
       Object.assign(jitImports, aot.imports);
     }
     kw = await WebAssembly.instantiate(kwMod, { env: { memory: mem }, unkernel: jitImports }); // a Module gives the Instance
+    if (WebAssembly.Module.imports(kernelMod).some((i) => i.module === 'kwemu' && i.name === 'kw_code_changed') && typeof kw.exports.kw_code_changed !== 'function') {
+      throw new Error('kwemu.wasm does not export kw_code_changed (rebuild kwemu with validation-epoch patches)');
+    }
     kwTable = kw.exports.__indirect_function_table ?? null;
     aot?.attach(kw, mem, kwTable);
     smp?.kwemu(kw);
@@ -512,14 +605,13 @@ export async function createKernel({ kernel, kwemu = null, ramdisk = null, disk 
   // a macrotask (sockets, WebSockets, messages run in between)
   const macrotask = typeof setImmediate === 'function' ? () => new Promise((r) => setImmediate(r))
     : (() => { const ch = new MessageChannel(); const q = []; ch.port1.onmessage = () => q.shift()?.(); return () => new Promise((r) => { q.push(r); ch.port2.postMessage(0); }); })();
-  // run fiber `to` next: rewind its saved stack, or start it fresh
-  function enter(to) {
-    const v = new DataView(mem.buffer);
-    ex.__stack_pointer.value = v.getBigUint64(Number(to) + 16, true);
-    const state = v.getUint32(Number(to) + 24, true);
+  // prepare fiber `to` to run next: rewind its saved stack, or start it fresh (zero allocations per switch)
+  function prepareFiber(to) {
+    const v = memDV(), n = Number(to);
+    ex.__stack_pointer.value = v.getBigUint64(n + 16, true);
+    const state = v.getUint32(n + 24, true);
     if (env.XNU_TRACE_FIBERS) log(`[fiber] -> 0x${to.toString(16)} ${state === 1 ? 'rewind' : 'fresh'} sp 0x${ex.__stack_pointer.value.toString(16)}`);
     if (state === 1) ex.asyncify_start_rewind(to);
-    return () => ex.xnu_wasm_fiber_entry(to);
   }
 
   // Snapshots (tools/xnu-node/snapshot.mjs stores them). Between two fiber
@@ -646,7 +738,7 @@ export async function createKernel({ kernel, kwemu = null, ramdisk = null, disk 
   function fiberLoop(yielding = false) {
     if (yielding) return fiberLoopYielding();
     smpResumeBegin();
-    let next = resumeTo !== null ? enter(resumeTo) : () => (smp?.cpu ? smp.secondaryStart() : ex.xnu_wasm_start());
+    let curFiber = resumeTo;
     resumeTo = null;
     const limit = Number(env.XNU_TIMEOUT ?? 120) * 1000, t0 = performance.now();   // XNU_TIMEOUT=0: no limit
     for (;;) {
@@ -655,7 +747,9 @@ export async function createKernel({ kernel, kwemu = null, ramdisk = null, disk 
       if (limit && performance.now() - t0 > limit) return `stopped after ${limit / 1000} s (XNU_TIMEOUT), ${stats.switches} switches`;
       let to = null;
       try {
-        next();
+        if (curFiber !== null) { prepareFiber(curFiber); ex.xnu_wasm_fiber_entry(curFiber); }
+        else if (smp?.cpu) smp.secondaryStart();
+        else ex.xnu_wasm_start();
         if (ex.asyncify_get_state() !== 1) return `kernel returned to the host after ${stats.switches} switches`;
         ex.asyncify_stop_unwind();
         to = fiberPending; fiberPending = null;
@@ -667,20 +761,21 @@ export async function createKernel({ kernel, kwemu = null, ramdisk = null, disk 
       stats.switches++;
       if (smp?.cpu && smp.stopWanted()) smpPark(to);
       if (snapshotNow() && smpStop()) { const cb = snapRequest; snapRequest = null; try { cb(capture(to)); } finally { smp?.resumeWorld(); } }
-      next = enter(to);
+      curFiber = to;
     }
   }
 
   async function fiberLoopYielding() {
     smpResumeBegin();
-    let next = resumeTo !== null ? enter(resumeTo) : () => (smp?.cpu ? smp.secondaryStart() : ex.xnu_wasm_start());
+    let curFiber = resumeTo;
     resumeTo = null;
     const limit = Number(env.XNU_TIMEOUT ?? 120) * 1000, t0 = performance.now();   // XNU_TIMEOUT=0: no limit
     let lastYield = performance.now();
     for (;;) {
       // every ~8 ms; at once while the host GPU waits on a readback (mapAsync completes in the event loop)
       // (a further CPU, which yields only for host/aot.mjs's modules to arrive: every 40 ms, with the kernel lock dropped as CPU 0's yieldBegin does)
-      if (performance.now() - lastYield > (smp?.cpu ? 40 : 8) || gpu?.busy?.()) {
+      const yieldMs = (smp?.cpu || (!net && !gpu && env.XNU_YIELD !== '1')) ? 40 : 8;
+      if (performance.now() - lastYield > yieldMs || gpu?.busy?.()) {
         if (smp?.cpu) {
           const held = Atomics.load(smp.area.i32, 0) === 1 + smp.cpu;
           if (held) ex.xnu_smp_unlock();
@@ -694,7 +789,9 @@ export async function createKernel({ kernel, kwemu = null, ramdisk = null, disk 
       if (limit && performance.now() - t0 > limit) return `stopped after ${limit / 1000} s (XNU_TIMEOUT), ${stats.switches} switches`;
       let to = null;
       try {
-        next();
+        if (curFiber !== null) { prepareFiber(curFiber); ex.xnu_wasm_fiber_entry(curFiber); }
+        else if (smp?.cpu) smp.secondaryStart();
+        else ex.xnu_wasm_start();
         if (ex.asyncify_get_state() !== 1) return `kernel returned to the host after ${stats.switches} switches`;
         ex.asyncify_stop_unwind();
         to = fiberPending; fiberPending = null;
@@ -706,14 +803,14 @@ export async function createKernel({ kernel, kwemu = null, ramdisk = null, disk 
       stats.switches++;
       if (smp?.cpu && smp.stopWanted()) smpPark(to);
       if (snapshotNow() && smpStop()) { const cb = snapRequest; snapRequest = null; try { await cb(gpu ? await captureGpu(to) : capture(to)); } finally { smp?.resumeWorld(); } }
-      next = smp ? () => enter(to)() : enter(to);   // (several CPUs: enter after the yield, which calls the kernel)
+      curFiber = to;
     }
   }
 
 
   function boot() {
-    if (smp && !smp.cpu) {   // the other CPUs' Workers come up first (they wait for xnu_host.cpu_start)
-      if (!smp.started) return smp.startOthers().then(() => boot());
+    if (smp && !smp.cpu) {   // the other CPUs' Workers come up first (nested Workers in Chrome need CPU 0's event loop to turn until READY)
+      if (!smp.started) return smp.startOthers(true).then(() => { aot?.attachSmp?.(); return boot(); });
     }
     // (CPUs 1..: a GPU channel needs no yields; a kwemu with whole-function compile on does: its modules arrive as messages, host/aot.mjs)
     if ((net || gpu || env.XNU_YIELD === '1' || aot?.on) && (!smp?.cpu || aot?.on) && ex.asyncify_start_unwind && ex.xnu_wasm_fiber_entry) {

@@ -59,17 +59,21 @@ const diskFile = opt('--disk'), rdFile = opt('--ramdisk');
 const snapSave = opt('--snapshot-save'), snapLoad = opt('--snapshot-load');
 const kwPath = process.env.KWEMU_WASM ?? path.replace(/[^/]*$/, 'kwemu.wasm');
 const kernelBytes = fs.readFileSync(path), kwemuBytes = fs.existsSync(kwPath) ? fs.readFileSync(kwPath) : null;
-// what a saved machine belongs to
-const snapStamp = {
+const cpus = Number(process.env.XNU_CPUS ?? 0);
+const cpuKernelBytes = cpus > 1 ? fs.readFileSync(path.replace(/[^/]*$/, 'xnu-cpu.wasm')) : null;
+const cpuKwemuBytes = cpus > 1 ? fs.readFileSync(path.replace(/[^/]*$/, 'kwemu-cpu.wasm')) : null;
+// what a saved machine belongs to (only computed when --snapshot-save or --snapshot-load is used: skips ~60 MiB SHA-256 on normal boots, while still stamping the booted code upfront for saves)
+const snapStamp = (snapSave || snapLoad) ? {
   kernel: fileHash(kernelBytes), kwemu: kwemuBytes ? fileHash(kwemuBytes) : null, host: hostHash(), dramMiB: Number(process.env.XNU_DRAM_MIB || 1024),
-  jit: process.env.XNU_JIT !== '0', net: argv.includes('--net') || !!opt('--wisp'), fb: !!process.env.XNU_FB, gpu: !!process.env.XNU_GPU, cpus: Number(process.env.XNU_CPUS ?? 0),
+  jit: process.env.XNU_JIT !== '0', net: argv.includes('--net') || !!opt('--wisp'), fb: !!process.env.XNU_FB, gpu: !!process.env.XNU_GPU, cpus,
   // several CPUs: the other CPUs' modules too (a machine saved with another build of them is another machine)
-  smpBuild: Number(process.env.XNU_CPUS ?? 0) > 1 ? ['xnu-cpu.wasm', 'kwemu-cpu.wasm'].map((n) => fileHash(fs.readFileSync(path.replace(/[^/]*$/, n)))).join('+') : null,
+  smpBuild: cpus > 1 ? [cpuKernelBytes, cpuKwemuBytes].map((b) => fileHash(b)).join('+') : null,
   ro: !!process.env.XNU_DISK_RO, seed: process.env.XNU_SEED ?? null,
-};
+} : null;
+const getSnapStamp = () => snapStamp;
 let snap = null;   // a snapshot to resume (openSnapshot)
 if (snapLoad) {
-  const s = openSnapshot(snapLoad, { stamp: snapStamp, diskFile });
+  const s = openSnapshot(snapLoad, { stamp: getSnapStamp(), diskFile });
   const why = s.refused ?? (BigInt(s.meta.utcNs) > BigInt(Date.now()) * 1000000n ? 'this machine\'s clock is before its save' : null);
   if (why) {
     print(`[run.mjs] snapshot ${snapLoad} refused: ${why}\n`);
@@ -100,7 +104,7 @@ if (opt('--input')) {
         if (!snapSave) process.exit(0);
         kRef.requestSnapshot((state) => {   // the guest stands still until it returns (a Promise: until that resolves; only the yielding loop waits for one)
           if (state.refused) { print(`[run.mjs] no snapshot: ${state.refused}\n`); process.exit(3); }
-          const opts = { diskFile, diskMode: argv.includes('--snapshot-inplace') ? 'inplace' : 'clone', stamp: snapStamp, extra: { flows: flowsOf(net) } };
+          const opts = { diskFile, diskMode: argv.includes('--snapshot-inplace') ? 'inplace' : 'clone', stamp: getSnapStamp(), extra: { flows: flowsOf(net) } };
           const saved = (r) => { print(`[run.mjs] snapshot ${snapSave}: ${(r.raw / 2 ** 20).toFixed(0)} MiB of memory in ${r.runs} runs -> ${(r.packed / 2 ** 20).toFixed(0)} MiB, ${r.ms.toFixed(0)} ms\n`); process.exit(0); };
           const failed = (e) => { print(`[run.mjs] no snapshot: ${e.message}\n`); process.exit(3); };
           if (!state.gpu) { try { saved(saveSnapshotSync(snapSave, state, opts)); } catch (e) { failed(e); } return; }   // (no GPU: the loop may be the synchronous one)
@@ -253,8 +257,7 @@ if (process.env.XNU_GPU) {
   setInterval(() => { const r = gpu.report(); if (r !== said) { said = r; process.stdout.write(`\n[gpu] at ${new Date().toTimeString().slice(0, 8)}\n${r}\n`); } }, 60_000).unref();
 }
 // XNU_CPUS=N: several CPUs (docs/smp-plan-2.md): a kernel built with XNU_SMP=1 on a shared memory, xnu-cpu.wasm and kwemu-cpu.wasm next to it
-const cpus = Number(process.env.XNU_CPUS ?? 0);
-const smp = cpus ? { cpu: 0, ncpus: cpus, fuzz: process.env.XNU_SMP_FUZZ, fault: process.env.XNU_SMP_FAULT, others: cpus < 2 ? null : { kernel: fs.readFileSync(path.replace(/xnu\.wasm$/, 'xnu-cpu.wasm')), kwemu: fs.readFileSync(path.replace(/xnu\.wasm$/, 'kwemu-cpu.wasm')), env: { ...process.env } } } : null;
+const smp = cpus ? { cpu: 0, ncpus: cpus, fuzz: process.env.XNU_SMP_FUZZ, fault: process.env.XNU_SMP_FAULT, others: cpus < 2 ? null : { kernel: cpuKernelBytes, kwemu: cpuKwemuBytes, env: { ...process.env } } } : null;
 const makeKernel = () => createKernel({
   smp,
   kernel: kernelBytes,

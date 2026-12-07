@@ -22,6 +22,7 @@ export async function openStore(env = {}) {
       async get(name) { try { return new Uint8Array(fs.readFileSync(path.join(dir, name))); } catch { return null; } },
       async put(name, bytes) { const f = path.join(dir, name); fs.writeFileSync(f + '.tmp', bytes); fs.renameSync(f + '.tmp', f); },
       async remove(name) { try { fs.unlinkSync(path.join(dir, name)); } catch {} },
+      async list() { try { return fs.readdirSync(dir); } catch { return []; } },
       async usage() { return fs.readdirSync(dir).reduce((n, f) => n + fs.statSync(path.join(dir, f)).size, 0); },
     };
   }
@@ -39,6 +40,7 @@ export async function openStore(env = {}) {
       else { const f = await root.getFileHandle(name, { create: true }); const w2 = await f.createWritable(); await w2.write(bytes); await w2.close(); await root.removeEntry(tmp).catch(() => {}); }
     },
     async remove(name) { try { await root.removeEntry(name); } catch {} },
+    async list() { const out = []; for await (const [n, h] of root.entries()) if (h.kind === 'file') out.push(n); return out; },
     async usage() { let n = 0; for await (const [, h] of root.entries()) if (h.kind === 'file') n += (await h.getFile()).size; return n; },
   };
 }

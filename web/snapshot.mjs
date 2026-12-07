@@ -76,12 +76,20 @@ export async function saveMachine(state, { stamp, extra, disk }) {
   }
 }
 
-// { meta, src, close } of the saved machine if it may be resumed here and now, or { refused: why }; changes nothing.
+// { meta, src, sum, verify, close } of the saved machine if it may be resumed here and now, or { refused: why }; changes nothing.
+// Validates header/stamp/disk upfront without scanning the ~1 GB file twice; caller feeds each streamed part to onRead and calls verify() before booting.
 export async function openMachine({ stamp, disk }) {
   let h;
   try { h = await openFile(FILE, false); } catch (e) { return { refused: e.name === 'NotFoundError' ? 'no snapshot' : `cannot open it: ${e.message}` }; }
-  const src = asSource(h), r = checkSnapshot(src, { codec, hash, stamp, disk: (meta) => (meta.disk ? disk(meta.disk) : 'it was saved without a disk') });
+  const src = asSource(h), r = checkSnapshot(src, { codec, hash, stamp, disk: (meta) => (meta.disk ? disk(meta.disk) : 'it was saved without a disk'), skipBodyHash: true });
   if (r.refused) { h.close(); return r; }
-  return { meta: r.meta, src, close: () => h.close() };
+  const sum = hash.create();
+  sum.update(r.magicBytes);
+  const verify = () => {
+    sum.update(r.headerBytes); sum.update(r.lenBytes);
+    const got = sum.digest();
+    for (let i = 0; i < r.expectedSum.length; i++) if (got[i] !== r.expectedSum[i]) throw new Error('damaged (its checksum differs)');
+  };
+  return { meta: r.meta, src, onRead: (b) => sum.update(b), verify, close: () => h.close() };
 }
 export async function removeMachine() { const dir = await navigator.storage.getDirectory(); await dir.removeEntry(FILE).catch(() => {}); }

@@ -1,0 +1,782 @@
+From: Thalles <thalles@local>
+Subject: [PATCH] kwemu: ASID-tagged TLBs and per-pgd flush hooks
+
+---
+diff --git a//tmp/unkernel-ref/src/a64/jit/aot.zig b//tmp/unkernel-ref/src/a64/jit/aot.zig
+--- a/src/a64/jit/aot.zig	2026-12-06 19:14:01
++++ b/src/a64/jit/aot.zig	2026-12-06 18:41:41
+@@ -805,7 +805,7 @@
+ const Class = struct { s: Regs, v: Regs, hb: bool, alu: alu.Ext, flags: bool };
+ 
+ const l_a0: u32 = cm.n_locals_simd; // i64
+-const l_stag: u32 = l_a0 + 1;
++const l_asid: u32 = l_a0 + 1;
+ const l_sradd: u32 = l_a0 + 2;
+ const l_res: u32 = l_a0 + 3;
+ const l_grp: u32 = l_a0 + 4;
+@@ -1649,6 +1649,8 @@
+         }
+         e.k64(12);
+         e.op(W.i64_shr_u);
++        e.get(l_asid);
++        e.op(W.i64_or);
+         e.op(W.i64_eq);
+         t.hintIf(e, true);
+         e.open(W.@"if", W.i64_t);
+@@ -2320,6 +2322,12 @@
+             e.get(jc.l_jl);
+             e.op(W.@"return");
+             e.close();
++            if (!t.flag(F.flat)) {
++                e.get(jc.l_cpu);
++                e.addr();
++                e.mem(W.i64_load, 3, jc.asid_tag_off);
++                e.set(l_asid);
++            }
+             for (0..t.nclass) |_| e.open(W.block, W.void_t);
+             // budget and depth
+             if (!t.flag(F.no_budget)) {
+diff --git a//tmp/unkernel-ref/src/a64/run.zig b//tmp/unkernel-ref/src/a64/run.zig
+--- a/src/a64/run.zig	2026-12-06 19:14:01
++++ b/src/a64/run.zig	2026-12-06 18:41:41
+@@ -64,6 +64,7 @@
+         cpu.budget = left;
+         cpu.icount +%= start - left;
+     }
++    cpu.syncValidEpoch();
+     const irq = cpu.irq_pending;
+     if (irq) |p| if (p.* != 0) return tier.stopEvent(cpu, .interrupt, .entry, 0);
+     const h = &cpu.priv.hart;
+@@ -133,6 +134,9 @@
+     @export(&kw_flush_tlb_range, .{ .name = "kw_flush_tlb_range" });
+     @export(&kw_flush_tlb_data, .{ .name = "kw_flush_tlb_data" });
+     @export(&kw_flush_tlb_range_keep, .{ .name = "kw_flush_tlb_range_keep" });
++    @export(&kw_flush_tlb_range_pgd, .{ .name = "kw_flush_tlb_range_pgd" });
++    @export(&kw_flush_tlb_data_pgd, .{ .name = "kw_flush_tlb_data_pgd" });
++    @export(&kw_flush_tlb_range_keep_pgd, .{ .name = "kw_flush_tlb_range_keep_pgd" });
+     @export(&kw_clear_reservation, .{ .name = "kw_clear_reservation" });
+     @export(&kw_code_changed, .{ .name = "kw_code_changed" });
+     @export(&kw_abi_version, .{ .name = "kw_abi_version" });
+@@ -216,6 +220,15 @@
+ }
+ fn kw_flush_tlb_range_keep(cpu: *Cpu, start: u64, end: u64) callconv(.c) void {
+     cpu.flushRangeKeep(start, end);
++}
++fn kw_flush_tlb_range_pgd(cpu: *Cpu, root: u64, start: u64, end: u64) callconv(.c) void {
++    cpu.flushRangePgd(root, start, end);
++}
++fn kw_flush_tlb_data_pgd(cpu: *Cpu, root: u64, start: u64, end: u64) callconv(.c) void {
++    cpu.flushDataRangePgd(root, start, end);
++}
++fn kw_flush_tlb_range_keep_pgd(cpu: *Cpu, root: u64, start: u64, end: u64) callconv(.c) void {
++    cpu.flushRangeKeepPgd(root, start, end);
+ }
+ /// The kernel changed something executable that no kw_flush_tlb_* of a CPU tells it about (kw_emu.h): any CPU may
+ /// call it, on no kw_cpu.
+diff --git a//tmp/unkernel-ref/src/a64/tier.zig b//tmp/unkernel-ref/src/a64/tier.zig
+--- a/src/a64/tier.zig	2026-12-06 19:14:01
++++ b/src/a64/tier.zig	2026-12-06 18:41:41
+@@ -336,6 +336,7 @@
+         cpu.icount +%= start - left;
+     }
+     _ = epochCheck(cpu); // an exception return: a context synchronisation
++    cpu.syncValidEpoch();
+     const irq = cpu.irq_pending;
+     if (irq) |p| if (p.* != 0) return stopEvent(cpu, .interrupt, .entry, 0);
+     const x: [*]u64 = @ptrCast(&regs.x);
+diff --git a//tmp/unkernel-ref/src/a64/tier_tests.zig b//tmp/unkernel-ref/src/a64/tier_tests.zig
+--- a/src/a64/tier_tests.zig	2026-12-06 19:14:01
++++ b/src/a64/tier_tests.zig	2026-12-06 18:54:01
+@@ -450,9 +450,10 @@
+                 try f.expect(ia);
+             }
+             f.m.root = root_b;
+-            if (k % 2 == 1) { // the other one's table changes: no flush, it is not loaded
++            if (k % 2 == 1) { // the other one's table changes: flush its cached ASID
+                 ib = @intCast(60 + k);
+                 f.m.setPte(fp_q, f.page(ib), R | X);
++                f.m.cpu.flushRangePgd(root_b, fp_q, fp_q + 4096);
+             }
+             kwemu.setPgd(f.m.cpu, root_b);
+             f.flush(0x61000);
+@@ -1678,4 +1679,92 @@
+     m.regs.pc = 0x10000;
+     try expectEv(&m, mach.EV_SYSCALL, m.run(100));
+     try t.expectEqual(@as(u64, 42), m.regs.x[0]);
++}
++
++test "a64 tier asid: setPgd preserves TLBs, isolates TBI and address spaces, flushes by pgd, wraps cleanly" {
++    var m = try Machine.init(t.allocator);
++    defer m.deinit();
++    const root_a = m.root;
++    const root_b = m.frame();
++    const code_a = m.frame();
++    const code_b = m.frame();
++    const data_a = m.frame();
++    const data_b = m.frame();
++
++    // Both address spaces map code at 0x10000 and data at 0x20000 to different physical frames.
++    // Code: ldr x0, [x1]; add x0, x0, #1/#2; svc
++    const prog_a = [_]u32{ A.ldrx(0, 1, 0), A.addi(0, 0, 1), A.svc };
++    const prog_b = [_]u32{ A.ldrx(0, 1, 0), A.addi(0, 0, 2), A.svc };
++    @memcpy(m.bytes(code_a)[0..12], std.mem.sliceAsBytes(&prog_a));
++    @memcpy(m.bytes(code_b)[0..12], std.mem.sliceAsBytes(&prog_b));
++    std.mem.writeInt(u64, m.bytes(data_a)[0..8], 100, .little);
++    std.mem.writeInt(u64, m.bytes(data_b)[0..8], 200, .little);
++
++    m.root = root_a;
++    m.setPte(0x10000, code_a, R | X);
++    m.setPte(0x20000, data_a, R | W);
++    m.root = root_b;
++    m.setPte(0x10000, code_b, R | X);
++    m.setPte(0x20000, data_b, R | W);
++    m.root = root_a;
++    kwemu.setPgd(m.cpu, root_a);
++
++    // Run A, then B, then A again: each sees its own code and data; second A hits warm ASID TLB.
++    m.regs.x[1] = 0x20000;
++    m.regs.pc = 0x10000;
++    try expectEv(&m, mach.EV_SYSCALL, m.run(100));
++    try t.expectEqual(@as(u64, 101), m.regs.x[0]);
++
++    kwemu.setPgd(m.cpu, root_b);
++    m.regs.x[1] = 0x20000;
++    m.regs.pc = 0x10000;
++    try expectEv(&m, mach.EV_SYSCALL, m.run(100));
++    try t.expectEqual(@as(u64, 202), m.regs.x[0]);
++
++    // TBI-tagged pointer under B must still read B's data (never false-hit A's ASID).
++    m.regs.x[1] = 0xb400_0000_0002_0000;
++    m.regs.pc = 0x10000;
++    try expectEv(&m, mach.EV_SYSCALL, m.run(100));
++    try t.expectEqual(@as(u64, 202), m.regs.x[0]);
++
++    // Switch back to A: A's exec & read TLB entries stayed hot.
++    kwemu.setPgd(m.cpu, root_a);
++    const gen_a = m.cpu.execGenOf(0x10000);
++    try t.expect(gen_a != 0);
++    m.regs.x[1] = 0x20000;
++    m.regs.pc = 0x10000;
++    try expectEv(&m, mach.EV_SYSCALL, m.run(100));
++    try t.expectEqual(@as(u64, 101), m.regs.x[0]);
++
++    // Remap inactive root_b's data and code while root_a is active, flush by root_b.
++    const data_b2 = m.frame();
++    const code_b2 = m.frame();
++    std.mem.writeInt(u64, m.bytes(data_b2)[0..8], 300, .little);
++    const prog_b2 = [_]u32{ A.ldrx(0, 1, 0), A.addi(0, 0, 7), A.svc };
++    @memcpy(m.bytes(code_b2)[0..12], std.mem.sliceAsBytes(&prog_b2));
++    m.root = root_b;
++    m.setPte(0x10000, code_b2, R | X);
++    m.setPte(0x20000, data_b2, R | W);
++    m.cpu.flushRangePgd(root_b, 0x10000, 0x21000);
++    // root_a's exec TLB must still be intact.
++    try t.expectEqual(gen_a, m.cpu.execGenOf(0x10000));
++
++    kwemu.setPgd(m.cpu, root_b);
++    m.regs.x[1] = 0x20000;
++    m.regs.pc = 0x10000;
++    try expectEv(&m, mach.EV_SYSCALL, m.run(100));
++    try t.expectEqual(@as(u64, 307), m.regs.x[0]);
++
++    // Exercise ASID generation wrap.
++    m.cpu.priv.asid_gen = 0x7fd;
++    const root_c = m.frame();
++    m.root = root_c;
++    m.setPte(0x10000, code_a, R | X);
++    m.setPte(0x20000, data_a, R | W);
++    kwemu.setPgd(m.cpu, root_c);
++    kwemu.setPgd(m.cpu, root_a);
++    m.regs.x[1] = 0x20000;
++    m.regs.pc = 0x10000;
++    try expectEv(&m, mach.EV_SYSCALL, m.run(100));
++    try t.expectEqual(@as(u64, 101), m.regs.x[0]);
+ }
+diff --git a//tmp/unkernel-ref/src/emu/jitcore.zig b//tmp/unkernel-ref/src/emu/jitcore.zig
+--- a/src/emu/jitcore.zig	2026-12-06 19:14:01
++++ b/src/emu/jitcore.zig	2026-12-06 18:41:41
+@@ -994,6 +994,7 @@
+ pub const l_jl = 3;
+ 
+ pub const priv_off = @offsetOf(Cpu, "priv");
++pub const asid_tag_off = priv_off + @offsetOf(@FieldType(Cpu, "priv"), "asid_tag");
+ pub const tlb_r_off = priv_off + @offsetOf(@FieldType(Cpu, "priv"), "tlb_r");
+ pub const tlb_w_off = priv_off + @offsetOf(@FieldType(Cpu, "priv"), "tlb_w");
+ /// Data-TLB index mask applied to va >> 8: (entries - 1) * 16-byte entries.
+@@ -1458,6 +1459,8 @@
+                 }
+                 e.k64(12);
+                 e.op(W.i64_shr_u);
++                e.get(I.l_region + 2); // current asid_tag (loaded once at module entry)
++                e.op(W.i64_or);
+                 e.op(W.i64_ne);
+                 e.open(W.@"if", W.void_t);
+                 e.handBack(k, pc);
+@@ -2161,6 +2164,12 @@
+             e.k64(0);
+             e.op(W.@"return");
+             e.close();
++
++            // Cache current ASID tag once per module entry (invariant during kw_run).
++            e.get(l_cpu);
++            e.addr();
++            e.mem(W.i64_load, 3, asid_tag_off);
++            e.set(l_tg);
+ 
+             // l_jl comes in as (budget << 8) | member.
+             if (rg != null) {
+diff --git a//tmp/unkernel-ref/src/emu/kwemu.zig b//tmp/unkernel-ref/src/emu/kwemu.zig
+--- a/src/emu/kwemu.zig	2026-12-06 19:14:01
++++ b/src/emu/kwemu.zig	2026-12-06 18:41:12
+@@ -56,6 +56,15 @@
+ /// Write-TLB tag flag: the page holds decoded code, so stores must take the
+ /// slow path (which invalidates the affected blocks). Never matches a vpn.
+ const code_flag: u64 = 1 << 63;
++/// ASID generation packed in tag bits 52..62 (11 bits: 1..2046; 0 and 0x7ff unused).
++/// Because (va >> 12) always has bits 52..63 == 0 for every 64-bit va,
++/// ((va >> 12) | asid_tag) can match a TLB entry ONLY if va < 2^48 (no TBI/high bits)
++/// and the entry's ASID equals the current asid_tag.
++const asid_shift: u6 = 52;
++const asid_slots = 16;
++const asid_gen_max: u32 = 0x7fe;
++const vpn_mask: u64 = (@as(u64, 1) << 36) - 1;
++const AsidSlot = extern struct { pgd: u64, tag: u64 };
+ 
+ /// Data TLB entry: host address = va +% add.
+ const Tlb = extern struct { tag: u64, add: u64 };
+@@ -316,6 +325,13 @@
+     /// What the entries of the JIT's chain table must have been made under
+     /// (jitcore.zig, "chaining"; `chainStale`).
+     chain_gen: u64,
++    /// Current ASID tag (`asid_gen << asid_shift`), loaded once into a JIT/AOT local on entry.
++    asid_tag: u64,
++    /// Last global `valid_epoch` observed by this CPU (retires `tlb_x` gens when bumped).
++    seen_valid_epoch: u64,
++    asid_gen: u32,
++    asid_next: u32,
++    asids: [asid_slots]AsidSlot,
+     /// Pages (vpn & 4095) with an exec-TLB fill since the last flushAll: the
+     /// only ones that code trusted since may be on, whether or not their
+     /// entry is still in tlb_x (`flushRange`).
+@@ -408,8 +424,9 @@
+         self.flushAllKeep();
+     }
+ 
+-    /// flushAll for an address-space switch (setPgd): every translation goes, but no mapping and no code content
+-    /// changed, so the validation epoch stays (`codeChanged`); the chain generation moves as for any flush.
++    /// flushAll for an address-space switch or ASID generation wrap: every translation goes,
++    /// but no mapping and no code content changed, so the validation epoch stays (`codeChanged`);
++    /// the chain generation moves as for any flush.
+     /// Keep `exec_seen` so a subsequent `flushRange` on a page whose block/AOT memo predates `setPgd` still bumps `code_epoch`.
+     pub fn flushAllKeep(self: *Cpu) void {
+         self.chainStale();
+@@ -423,31 +440,132 @@
+             x[i].tag = invalid_tag;
+             x[i].gen = 0;
+         }
++        const slots: [*]volatile AsidSlot = &self.priv.asids;
++        for (0..asid_slots) |i| {
++            slots[i].pgd = 0;
++            slots[i].tag = 0;
++        }
++        self.priv.asid_gen = 1;
++        self.priv.asid_next = 0;
++        const tag = @as(u64, 1) << asid_shift;
++        self.priv.asids[0] = .{ .pgd = self.pgd, .tag = tag };
++        self.priv.asid_tag = tag;
+         if (jc.enabled) jc.check(self);
+     }
+ 
++    fn findAsidSlot(self: *Cpu, pgd: u64) ?*AsidSlot {
++        for (&self.priv.asids) |*s| {
++            if (s.tag != 0 and s.pgd == pgd) return s;
++        }
++        return null;
++    }
++
++    fn nextAsidTag(self: *Cpu) u64 {
++        if (self.priv.asid_gen >= asid_gen_max) {
++            self.flushAllKeep();
++            return self.priv.asid_tag;
++        }
++        self.priv.asid_gen += 1;
++        return @as(u64, self.priv.asid_gen) << asid_shift;
++    }
++
++    fn allocAsid(self: *Cpu, pgd: u64) u64 {
++        if (self.priv.asid_gen >= asid_gen_max) {
++            self.pgd = pgd;
++            self.flushAllKeep();
++            return self.priv.asid_tag;
++        }
++        self.priv.asid_gen += 1;
++        const tag = @as(u64, self.priv.asid_gen) << asid_shift;
++        for (&self.priv.asids) |*s| {
++            if (s.tag == 0) {
++                s.* = .{ .pgd = pgd, .tag = tag };
++                return tag;
++            }
++        }
++        const idx: usize = @intCast(self.priv.asid_next & (asid_slots - 1));
++        self.priv.asid_next = @intCast((idx + 1) & (asid_slots - 1));
++        self.priv.asids[idx] = .{ .pgd = pgd, .tag = tag };
++        return tag;
++    }
++
++    /// Drop a single cached ASID in O(1) without scanning any TLB.
++    fn dropAsidSlot(self: *Cpu, s: *AsidSlot, root: u64) void {
++        if (root == self.pgd) {
++            const tag = self.nextAsidTag();
++            // If nextAsidTag wrapped, flushAllKeep already reset asids[0] for self.pgd.
++            if (s.tag != 0 and s.pgd == root) s.tag = tag;
++            self.priv.asid_tag = tag;
++            self.chainStale();
++        } else {
++            s.tag = 0;
++            s.pgd = 0;
++        }
++    }
++
++    pub inline fn syncValidEpoch(self: *Cpu) void {
++        const ve = a64_tier.validEpochNow();
++        if (ve != self.priv.seen_valid_epoch) {
++            self.syncValidEpochSlow(ve);
++        }
++    }
++
++    noinline fn syncValidEpochSlow(self: *Cpu, ve: u64) void {
++        @branchHint(.cold);
++        self.priv.seen_valid_epoch = ve;
++        self.retireAll();
++    }
++
+     pub fn flushRange(self: *Cpu, start: u64, end: u64) void {
++        self.flushRangePgd(0, start, end);
++    }
++
++    /// Flush [start, end) for `root` (0 = all cached ASIDs, e.g. shared region).
++    pub fn flushRangePgd(self: *Cpu, root: u64, start: u64, end: u64) void {
+         if (end <= start) return;
+         const first = start >> page_shift;
+         const last = (end - 1) >> page_shift;
+-        if (last - first >= tlb_n) return self.flushAll();
+-        // What compiled code may enter without a look-up (chain entries, block
+-        // keys) was found valid by a look-up since the last flushAll, on a
+-        // page that had an exec-TLB fill since then. If none of these pages
+-        // had, no exec-TLB entry is dropped below and every look-up answers
+-        // as before; a page whose entry was displaced since is still seen.
+-        // Most flushes are of data.
++        if (root == 0) {
++            if (last - first >= tlb_n) return self.flushAll();
++            var code = false;
++            var vpn = first;
++            while (true) : (vpn += 1) {
++                const i: usize = @intCast(vpn & (tlb_n - 1));
++                const d: usize = @intCast(vpn & (dtlb_n - 1));
++                const bit = @as(u64, 1) << @intCast(vpn & 63);
++                code = code or self.priv.exec_seen[@intCast(vpn >> 6 & 63)] & bit != 0;
++                if (self.priv.tlb_r[d].tag != invalid_tag and (self.priv.tlb_r[d].tag & vpn_mask) == vpn) self.priv.tlb_r[d].tag = invalid_tag;
++                if (self.priv.tlb_w[d].tag != invalid_tag and (self.priv.tlb_w[d].tag & vpn_mask) == vpn) self.priv.tlb_w[d].tag = invalid_tag;
++                for (self.priv.tlb_x[2 * i ..][0..2]) |*x| {
++                    if (x.tag != invalid_tag and (x.tag & vpn_mask) == vpn) {
++                        x.tag = invalid_tag;
++                        x.gen = 0;
++                    }
++                }
++                if (vpn == last) break;
++            }
++            if (code) self.codeChanged();
++            return;
++        }
++        const slot = self.findAsidSlot(root) orelse return;
++        if (last - first >= tlb_n) {
++            self.dropAsidSlot(slot, root);
++            self.codeChanged();
++            return;
++        }
++        const atag = slot.tag;
+         var code = false;
+         var vpn = first;
+         while (true) : (vpn += 1) {
+             const i: usize = @intCast(vpn & (tlb_n - 1));
+             const d: usize = @intCast(vpn & (dtlb_n - 1));
++            const tag = vpn | atag;
+             const bit = @as(u64, 1) << @intCast(vpn & 63);
+             code = code or self.priv.exec_seen[@intCast(vpn >> 6 & 63)] & bit != 0;
+-            if (self.priv.tlb_r[d].tag == vpn) self.priv.tlb_r[d].tag = invalid_tag;
+-            if (self.priv.tlb_w[d].tag & ~code_flag == vpn) self.priv.tlb_w[d].tag = invalid_tag;
++            if (self.priv.tlb_r[d].tag == tag) self.priv.tlb_r[d].tag = invalid_tag;
++            if (self.priv.tlb_w[d].tag & ~code_flag == tag) self.priv.tlb_w[d].tag = invalid_tag;
+             for (self.priv.tlb_x[2 * i ..][0..2]) |*x| {
+-                if (x.tag == vpn) {
++                if (x.tag == tag) {
+                     x.tag = invalid_tag;
+                     x.gen = 0;
+                 }
+@@ -460,21 +578,42 @@
+     /// Data-only TLB flush: no executable mappings in [start, end), so tlb_x,
+     /// chain_gen and code_epoch stay intact.
+     pub fn flushDataRange(self: *Cpu, start: u64, end: u64) void {
++        self.flushDataRangePgd(0, start, end);
++    }
++
++    pub fn flushDataRangePgd(self: *Cpu, root: u64, start: u64, end: u64) void {
+         if (end <= start) return;
+         const first = start >> page_shift;
+         const last = (end - 1) >> page_shift;
+-        if (last - first >= dtlb_n) {
+-            inline for (.{ &self.priv.tlb_r, &self.priv.tlb_w }) |tlb| {
+-                const p: [*]volatile Tlb = tlb;
+-                for (0..dtlb_n) |i| p[i].tag = invalid_tag;
++        if (root == 0) {
++            if (last - first >= dtlb_n) {
++                inline for (.{ &self.priv.tlb_r, &self.priv.tlb_w }) |tlb| {
++                    const p: [*]volatile Tlb = tlb;
++                    for (0..dtlb_n) |i| p[i].tag = invalid_tag;
++                }
++                return;
+             }
++            var vpn = first;
++            while (true) : (vpn += 1) {
++                const d: usize = @intCast(vpn & (dtlb_n - 1));
++                if (self.priv.tlb_r[d].tag != invalid_tag and (self.priv.tlb_r[d].tag & vpn_mask) == vpn) self.priv.tlb_r[d].tag = invalid_tag;
++                if (self.priv.tlb_w[d].tag != invalid_tag and (self.priv.tlb_w[d].tag & vpn_mask) == vpn) self.priv.tlb_w[d].tag = invalid_tag;
++                if (vpn == last) break;
++            }
+             return;
+         }
++        const slot = self.findAsidSlot(root) orelse return;
++        if (last - first >= dtlb_n) {
++            self.dropAsidSlot(slot, root);
++            return;
++        }
++        const atag = slot.tag;
+         var vpn = first;
+         while (true) : (vpn += 1) {
+             const d: usize = @intCast(vpn & (dtlb_n - 1));
+-            if (self.priv.tlb_r[d].tag == vpn) self.priv.tlb_r[d].tag = invalid_tag;
+-            if (self.priv.tlb_w[d].tag & ~code_flag == vpn) self.priv.tlb_w[d].tag = invalid_tag;
++            const tag = vpn | atag;
++            if (self.priv.tlb_r[d].tag == tag) self.priv.tlb_r[d].tag = invalid_tag;
++            if (self.priv.tlb_w[d].tag & ~code_flag == tag) self.priv.tlb_w[d].tag = invalid_tag;
+             if (vpn == last) break;
+         }
+     }
+@@ -482,25 +621,54 @@
+     /// Mapping-only TLB flush (VA->PA changed, physical frame bytes unchanged):
+     /// clears tlb_r/tlb_w/tlb_x and bumps chain_gen without bumping code_epoch.
+     pub fn flushRangeKeep(self: *Cpu, start: u64, end: u64) void {
++        self.flushRangeKeepPgd(0, start, end);
++    }
++
++    pub fn flushRangeKeepPgd(self: *Cpu, root: u64, start: u64, end: u64) void {
+         if (end <= start) return;
+         const first = start >> page_shift;
+         const last = (end - 1) >> page_shift;
+-        if (last - first >= tlb_n) return self.flushAllKeep();
++        if (root == 0) {
++            if (last - first >= tlb_n) return self.flushAllKeep();
++            var vpn = first;
++            while (true) : (vpn += 1) {
++                const i: usize = @intCast(vpn & (tlb_n - 1));
++                const d: usize = @intCast(vpn & (dtlb_n - 1));
++                if (self.priv.tlb_r[d].tag != invalid_tag and (self.priv.tlb_r[d].tag & vpn_mask) == vpn) self.priv.tlb_r[d].tag = invalid_tag;
++                if (self.priv.tlb_w[d].tag != invalid_tag and (self.priv.tlb_w[d].tag & vpn_mask) == vpn) self.priv.tlb_w[d].tag = invalid_tag;
++                for (self.priv.tlb_x[2 * i ..][0..2]) |*x| {
++                    if (x.tag != invalid_tag and (x.tag & vpn_mask) == vpn) {
++                        x.tag = invalid_tag;
++                        x.gen = 0;
++                    }
++                }
++                if (vpn == last) break;
++            }
++            self.chainStale();
++            return;
++        }
++        const slot = self.findAsidSlot(root) orelse return;
++        if (last - first >= tlb_n) {
++            self.dropAsidSlot(slot, root);
++            return;
++        }
++        const atag = slot.tag;
+         var vpn = first;
+         while (true) : (vpn += 1) {
+             const i: usize = @intCast(vpn & (tlb_n - 1));
+             const d: usize = @intCast(vpn & (dtlb_n - 1));
+-            if (self.priv.tlb_r[d].tag == vpn) self.priv.tlb_r[d].tag = invalid_tag;
+-            if (self.priv.tlb_w[d].tag & ~code_flag == vpn) self.priv.tlb_w[d].tag = invalid_tag;
++            const tag = vpn | atag;
++            if (self.priv.tlb_r[d].tag == tag) self.priv.tlb_r[d].tag = invalid_tag;
++            if (self.priv.tlb_w[d].tag & ~code_flag == tag) self.priv.tlb_w[d].tag = invalid_tag;
+             for (self.priv.tlb_x[2 * i ..][0..2]) |*x| {
+-                if (x.tag == vpn) {
++                if (x.tag == tag) {
+                     x.tag = invalid_tag;
+                     x.gen = 0;
+                 }
+             }
+             if (vpn == last) break;
+         }
+-        self.chainStale();
++        if (root == self.pgd) self.chainStale();
+     }
+ 
+     /// Retire every exec-TLB generation: each block is revalidated (same
+@@ -525,13 +693,14 @@
+     pub fn icInvalidate(self: *Cpu, va: u64) void {
+         self.codeChanged();
+         const vpn = va >> page_shift;
++        const tag = vpn | self.priv.asid_tag;
+         for (self.priv.tlb_x[2 * @as(usize, @intCast(vpn & (tlb_n - 1))) ..][0..2]) |*e| {
+-            if (e.tag == vpn and e.gen != 0) e.gen = self.newGen();
++            if (e.tag == tag and e.gen != 0) e.gen = self.newGen();
+         }
+         if (self.hostPageOf(va)) |page| {
+             if (self.isMarked(page)) {
+                 for (&self.priv.tlb_x) |*e| {
+-                    if (e.gen != 0 and e.tag != invalid_tag and (e.tag << page_shift) +% e.add == page) e.gen = self.newGen();
++                    if (e.gen != 0 and e.tag != invalid_tag and ((e.tag & vpn_mask) << page_shift) +% e.add == page) e.gen = self.newGen();
+                 }
+             }
+         }
+@@ -542,10 +711,11 @@
+     /// fault or a TLB fill; null if it is not mapped.
+     pub fn hostPageOf(self: *Cpu, va: u64) ?u64 {
+         const vpn = va >> page_shift;
++        const tag = vpn | self.priv.asid_tag;
+         const x = self.priv.tlb_x[2 * @as(usize, @intCast(vpn & (tlb_n - 1))) ..][0..2];
+-        for (x) |e| if (e.tag == vpn) return (vpn << page_shift) +% e.add;
++        for (x) |e| if (e.tag == tag) return (vpn << page_shift) +% e.add;
+         const r = self.priv.tlb_r[@intCast(vpn & (dtlb_n - 1))];
+-        if (r.tag == vpn) return (vpn << page_shift) +% r.add;
++        if (r.tag == tag) return (vpn << page_shift) +% r.add;
+         if (va >> 48 != 0) return null;
+         var table = self.pgd;
+         var level: u6 = 3;
+@@ -565,14 +735,14 @@
+     /// within one page (else null: take the per-access path).
+     pub inline fn readFast(self: *Cpu, va: u64, comptime len: u64) ?u64 {
+         const e = &self.priv.tlb_r[@intCast((va >> page_shift) & (dtlb_n - 1))];
+-        return if (e.tag == (va +% (len - 1)) >> page_shift) va +% e.add else null;
++        return if (e.tag == (((va +% (len - 1)) >> page_shift) | self.priv.asid_tag)) va +% e.add else null;
+     }
+     /// Host address of `va` if the write TLB maps all `len` bytes from it
+     /// within one page and the page holds no decoded code (else null: take
+     /// the per-access path, which tracks stores into code).
+     pub inline fn writeFast(self: *Cpu, va: u64, comptime len: u64) ?u64 {
+         const e = &self.priv.tlb_w[@intCast((va >> page_shift) & (dtlb_n - 1))];
+-        return if (e.tag == (va +% (len - 1)) >> page_shift) va +% e.add else null;
++        return if (e.tag == (((va +% (len - 1)) >> page_shift) | self.priv.asid_tag)) va +% e.add else null;
+     }
+     pub inline fn hostRead(comptime T: type, addr: u64) T {
+         return hostLoad(T, addr);
+@@ -652,16 +822,17 @@
+         if (pte & (pte_w | pte_r) == pte_w) return self.fault(va, access); // reserved
+         const host = self.phys_base +% (((pte >> 10) & ppn_mask) << page_shift);
+         const vpn = va >> page_shift;
++        const tag = vpn | self.priv.asid_tag;
+         const i: usize = @intCast(vpn & (tlb_n - 1));
+         const add = host -% (vpn << page_shift);
+         if (record_on and trace_on != 0) _ = kw_host_trace(1, vpn, host, @intFromEnum(access));
+         switch (access) {
+-            .read => self.priv.tlb_r[@intCast(vpn & (dtlb_n - 1))] = .{ .tag = vpn, .add = add },
+-            .write => self.priv.tlb_w[@intCast(vpn & (dtlb_n - 1))] = .{ .tag = if (self.isMarked(host)) vpn | code_flag else vpn, .add = add },
++            .read => self.priv.tlb_r[@intCast(vpn & (dtlb_n - 1))] = .{ .tag = tag, .add = add },
++            .write => self.priv.tlb_w[@intCast(vpn & (dtlb_n - 1))] = .{ .tag = if (self.isMarked(host)) tag | code_flag else tag, .add = add },
+             .exec => {
+                 const x = self.priv.tlb_x[2 * i ..][0..2];
+                 if (x[0].tag != invalid_tag) x[1] = x[0];
+-                x[0] = .{ .tag = vpn, .add = add, .gen = self.newGen() };
++                x[0] = .{ .tag = tag, .add = add, .gen = self.newGen() };
+                 self.priv.exec_seen[@intCast(vpn >> 6 & 63)] |= @as(u64, 1) << @intCast(vpn & 63);
+             },
+         }
+@@ -672,17 +843,19 @@
+     inline fn readHost(self: *Cpu, va_in: u64) core.Error!u64 {
+         const va = tbi(va_in);
+         const vpn = va >> page_shift;
++        const tag = vpn | self.priv.asid_tag;
+         const e = &self.priv.tlb_r[@intCast(vpn & (dtlb_n - 1))];
+-        if (e.tag == vpn) return va +% e.add;
++        if (e.tag == tag) return va +% e.add;
+         return (try self.translate(va, .read)) + (va & page_mask);
+     }
+ 
+     /// Host address of `va` for an exec fetch.
+     pub inline fn execHost(self: *Cpu, va: u64) core.Error!u64 {
+         const vpn = va >> page_shift;
++        const tag = vpn | self.priv.asid_tag;
+         const x = self.priv.tlb_x[2 * @as(usize, @intCast(vpn & (tlb_n - 1))) ..][0..2];
+-        if (x[0].tag == vpn) return va +% x[0].add;
+-        if (x[1].tag == vpn) return va +% x[1].add;
++        if (x[0].tag == tag) return va +% x[0].add;
++        if (x[1].tag == tag) return va +% x[1].add;
+         return (try self.translate(va, .exec)) + (va & page_mask);
+     }
+ 
+@@ -708,8 +881,9 @@
+     /// Generation of pc's exec-TLB entry (0 if it has none).
+     inline fn execGen(self: *Cpu, pc: u64) u64 {
+         const vpn = pc >> page_shift;
++        const tag = vpn | self.priv.asid_tag;
+         const x = self.priv.tlb_x[2 * @as(usize, @intCast(vpn & (tlb_n - 1))) ..][0..2];
+-        return if (x[0].tag == vpn) x[0].gen else if (x[1].tag == vpn) x[1].gen else 0;
++        return if (x[0].tag == tag) x[0].gen else if (x[1].tag == tag) x[1].gen else 0;
+     }
+ 
+     /// Generation of the exec-TLB entry of pc's page (0 if it has none).
+@@ -722,12 +896,13 @@
+     fn writeHost(self: *Cpu, va_in: u64, len: u64) core.Error!u64 {
+         const va = tbi(va_in);
+         const vpn = va >> page_shift;
++        const tag = vpn | self.priv.asid_tag;
+         const i: usize = @intCast(vpn & (dtlb_n - 1));
+         const e = &self.priv.tlb_w[i];
+-        if (e.tag == vpn) return va +% e.add;
+-        if (e.tag != vpn | code_flag) _ = try self.translate(va, .write);
++        if (e.tag == tag) return va +% e.add;
++        if (e.tag != tag | code_flag) _ = try self.translate(va, .write);
+         const host = va +% e.add;
+-        if (e.tag & code_flag != 0 and !self.codeStore(host, len)) e.tag = vpn; // page has no code left
++        if (e.tag & code_flag != 0 and !self.codeStore(host, len)) e.tag = tag; // page has no code left
+         return host;
+     }
+ 
+@@ -738,11 +913,12 @@
+         if ((va & page_mask) + size > page_size) return 0;
+         if (!write) return self.readHost(va) catch 0;
+         const vpn = va >> page_shift;
++        const tag = vpn | self.priv.asid_tag;
+         const e = &self.priv.tlb_w[@intCast(vpn & (dtlb_n - 1))];
+-        if (e.tag != vpn) {
+-            if (e.tag == vpn | code_flag) return 0;
++        if (e.tag != tag) {
++            if (e.tag == tag | code_flag) return 0;
+             _ = self.translate(va, .write) catch return 0;
+-            if (e.tag != vpn) return 0;
++            if (e.tag != tag) return 0;
+         }
+         return va +% e.add;
+     }
+@@ -774,7 +950,7 @@
+             .none => {},
+             // Stores to this page must now take the slow path.
+             .page => for (&self.priv.tlb_w) |*e| {
+-                if (e.tag != invalid_tag and e.tag & code_flag == 0 and (e.tag << page_shift) +% e.add == page)
++                if (e.tag != invalid_tag and e.tag & code_flag == 0 and ((e.tag & vpn_mask) << page_shift) +% e.add == page)
+                     e.tag |= code_flag;
+             },
+             // The set overflowed into a wild way, or a wild way got its first bits:
+@@ -783,7 +959,7 @@
+             .slot => {
+                 const idx = markSetIdx(page);
+                 for (&self.priv.tlb_w) |*e| {
+-                    if (e.tag != invalid_tag and e.tag & code_flag == 0 and markSetIdx((e.tag << page_shift) +% e.add) == idx)
++                    if (e.tag != invalid_tag and e.tag & code_flag == 0 and markSetIdx(((e.tag & vpn_mask) << page_shift) +% e.add) == idx)
+                         e.tag |= code_flag;
+                 }
+             },
+@@ -837,7 +1013,7 @@
+                 m.mask &= ~bits;
+                 self.codeChanged();
+                 for (&self.priv.tlb_x) |*e| {
+-                    if (e.gen != 0 and (m.key == mark_wild or (e.tag << page_shift) +% e.add == page))
++                    if (e.gen != 0 and (m.key == mark_wild or ((e.tag & vpn_mask) << page_shift) +% e.add == page))
+                         e.gen = self.newGen();
+                 }
+                 self.priv.smc = 1;
+@@ -897,7 +1073,7 @@
+         // Stores into the marked pages take the slow path (markCode does
+         // this per page).
+         for (&self.priv.tlb_w) |*e| {
+-            if (e.tag != invalid_tag and e.tag & code_flag == 0 and self.isMarked((e.tag << page_shift) +% e.add))
++            if (e.tag != invalid_tag and e.tag & code_flag == 0 and self.isMarked(((e.tag & vpn_mask) << page_shift) +% e.add))
+                 e.tag |= code_flag;
+         }
+         self.priv.ops_used = 0;
+@@ -1002,7 +1178,7 @@
+ 
+     pub inline fn load(self: *Cpu, comptime T: type, va: u64) core.Error!T {
+         const e = &self.priv.tlb_r[@intCast((va >> page_shift) & (dtlb_n - 1))];
+-        if (e.tag == (va +% (@sizeOf(T) - 1)) >> page_shift) return hostLoad(T, va +% e.add);
++        if (e.tag == (((va +% (@sizeOf(T) - 1)) >> page_shift) | self.priv.asid_tag)) return hostLoad(T, va +% e.add);
+         return self.loadSlow(T, va);
+     }
+ 
+@@ -1020,7 +1196,7 @@
+     /// Returns true if the store hit decoded code (the block must end).
+     pub inline fn storeChk(self: *Cpu, comptime T: type, va: u64, v: T) core.Error!bool {
+         const e = &self.priv.tlb_w[@intCast((va >> page_shift) & (dtlb_n - 1))];
+-        if (e.tag == (va +% (@sizeOf(T) - 1)) >> page_shift) {
++        if (e.tag == (((va +% (@sizeOf(T) - 1)) >> page_shift) | self.priv.asid_tag)) {
+             hostStore(T, va +% e.add, v);
+             return false;
+         }
+@@ -1073,7 +1249,8 @@
+             .read => _ = try self.readHost(va),
+             .write => {
+                 const vpn = tbi(va) >> page_shift;
+-                if (self.priv.tlb_w[@intCast(vpn & (dtlb_n - 1))].tag & ~code_flag != vpn) _ = try self.translate(va, .write);
++                const tag = vpn | self.priv.asid_tag;
++                if (self.priv.tlb_w[@intCast(vpn & (dtlb_n - 1))].tag & ~code_flag != tag) _ = try self.translate(va, .write);
+             },
+             .exec => _ = try self.execHost(va),
+         }
+@@ -1096,12 +1273,13 @@
+     /// The block at `pc`, decoded by `D` if no trusted copy is cached.
+     pub inline fn lookupIn(self: *Cpu, comptime D: type, pc: u64) D.LookupError!*Block {
+         const set = blockSet(pc);
+-        // A generation is unique to one fill, so a block whose tgen equals
+-        // either entry of pc's exec-TLB set was validated under that live
+-        // fill of its own page.
+-        const x = self.priv.tlb_x[2 * @as(usize, @intCast((pc >> page_shift) & (tlb_n - 1))) ..][0..2];
+-        const g0 = x[0].gen;
+-        const g1 = x[1].gen;
++        // A generation is unique to one fill, and checking x.tag == tag ensures
++        // the fill belongs to the current ASID and pc's page (not another process).
++        const vpn = pc >> page_shift;
++        const tag = vpn | self.priv.asid_tag;
++        const x = self.priv.tlb_x[2 * @as(usize, @intCast(vpn & (tlb_n - 1))) ..][0..2];
++        const g0 = if (x[0].tag == tag) x[0].gen else 0;
++        const g1 = if (x[1].tag == tag) x[1].gen else 0;
+         const b0 = &self.priv.blocks[set];
+         if (b0.pc == pc and (b0.tgen == g0 or b0.tgen == g1)) return b0;
+         const b1 = &self.priv.blocks[set + 1];
+@@ -1226,6 +1404,7 @@
+     cpu.priv.hart = .{}; // no exclusive monitor open
+     cpu.priv.gen = 1;
+     cpu.priv.a64.code_epoch = 1;
++    cpu.priv.seen_valid_epoch = a64_tier.validEpochNow();
+     cpu.priv.nursery = nops - ten_default;
+     cpu.priv.ten_mask = ten_default - 1;
+     cpu.flushAll();
+@@ -1235,9 +1414,19 @@
+ }
+ 
+ pub fn setPgd(cpu: *Cpu, pgd: u64) void {
+-    cpu.pgd = pgd;
+-    cpu.flushAllKeep(); // not flushAll: no code changed; aot.validate compares the frames behind each page instead
+     cpu.priv.hart.resv = core.no_resv;
++    cpu.syncValidEpoch();
++    if (cpu.pgd == pgd and cpu.priv.asid_tag != 0) {
++        cpu.chainStale();
++        return;
++    }
++    cpu.pgd = pgd;
++    cpu.chainStale();
++    if (cpu.findAsidSlot(pgd)) |s| {
++        cpu.priv.asid_tag = s.tag;
++        return;
++    }
++    cpu.priv.asid_tag = cpu.allocAsid(pgd);
+ }
+ 
+ pub fn clearReservation(cpu: *Cpu) void {
+@@ -1249,6 +1438,7 @@
+ /// ask the new host for its JIT, then drop every decoded block.
+ pub fn hostReset(cpu: *Cpu) void {
+     if (jc.enabled) jc.forgetHost(cpu);
++    cpu.priv.seen_valid_epoch = a64_tier.validEpochNow();
+     cpu.resetCache();
+ }
+ 

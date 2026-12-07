@@ -21,21 +21,21 @@ index 3c4f968..19a79ed 100644
          m.print("[kwemu-stats] lookups_slow={d} revalidated={d} decoded={d} resets={d} blocks={d} block_insns={d} single_steps={d} walks r/w/x={d}/{d}/{d} generic={d}\n", .{
              st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7], st[8], st[9], st[10],
 diff --git a/src/emu/kwemu.zig b/src/emu/kwemu.zig
-index 040ab29..4c12154 100644
+index 5e0c6d8..5a90486 100644
 --- a/src/emu/kwemu.zig
 +++ b/src/emu/kwemu.zig
-@@ -270,8 +270,26 @@ pub const JitStats = extern struct {
+@@ -271,8 +271,26 @@ pub const JitStats = extern struct {
      /// (the key | 1 << 32, executions, of those calls from compiled code);
      /// the last entry counts what finds no free entry.
      gen_words: [3 * gen_words_n]u64 = @splat(0),
-+    /// Profile counters (`Prof`), 0028.
++    /// Profile counters (`Prof`), 0029.
 +    prof: [prof_n]u64 = @splat(0),
  };
  
 +pub const prof_n = 16;
-+/// -Dkwemu-stats (0028): TLB and code-invalidation events, in JitStats.prof.
++/// -Dkwemu-stats (0029): TLB and code-invalidation events, in JitStats.prof.
 +pub const Prof = struct {
-+    pub const flush_all = 0; // Cpu.flushAll (kw_flush_tlb_all, kw_set_pgd, range wider than the exec TLB)
++    pub const flush_all = 0; // Cpu.flushAll (kw_flush_tlb_all, range wider than the exec TLB)
 +    pub const flush_range = 1; // kw_flush_tlb_range calls
 +    pub const flush_range_pages = 2; // pages they covered (before the flushAll fallback)
 +    pub const set_pgd = 3; // kw_set_pgd calls
@@ -51,15 +51,15 @@ index 040ab29..4c12154 100644
  pub const gen_words_n = 256;
  
  /// -Dkwemu-stats: count one execution of the `generic` op `raw` in
-@@ -399,6 +417,7 @@ pub const Cpu = extern struct {
+@@ -400,6 +418,7 @@ pub const Cpu = extern struct {
      // ---- TLB ------------------------------------------------------------------
  
      pub fn flushAll(self: *Cpu) void {
 +        prof(self, Prof.flush_all, 1);
-         self.chainStale();
-         // Volatile stores: keep LLVM from turning this into a memset call.
-         inline for (.{ &self.priv.tlb_r, &self.priv.tlb_w }) |tlb| {
-@@ -419,6 +438,8 @@ pub const Cpu = extern struct {
+         self.priv.a64.code_epoch +%= 1;
+         const seen: [*]volatile u64 = &self.priv.exec_seen;
+         for (0..64) |i| seen[i] = 0;
+@@ -428,6 +447,8 @@ pub const Cpu = extern struct {
          if (end <= start) return;
          const first = start >> page_shift;
          const last = (end - 1) >> page_shift;
@@ -68,23 +68,23 @@ index 040ab29..4c12154 100644
          if (last - first >= tlb_n) return self.flushAll();
          // What compiled code may enter without a look-up (chain entries, block
          // keys) was found valid by a look-up since the last flushAll, on a
-@@ -451,6 +472,7 @@ pub const Cpu = extern struct {
+@@ -460,6 +481,7 @@ pub const Cpu = extern struct {
      /// stays in the arena, so blocks that did not change cost one compare
      /// of their raw words.
      pub fn retireAll(self: *Cpu) void {
 +        prof(self, Prof.retire_all, 1);
-         self.chainStale();
+         self.codeChanged();
          for (&self.priv.tlb_x) |*e| {
              if (e.gen != 0) e.gen = self.newGen();
-@@ -466,6 +488,7 @@ pub const Cpu = extern struct {
+@@ -475,6 +497,7 @@ pub const Cpu = extern struct {
      /// (an unmapped va has no decoded code that could still be trusted: its
      /// unmap was flushed).
      pub fn icInvalidate(self: *Cpu, va: u64) void {
 +        prof(self, Prof.ic_ivau, 1);
-         self.chainStale();
+         self.codeChanged();
          const vpn = va >> page_shift;
          for (self.priv.tlb_x[2 * @as(usize, @intCast(vpn & (tlb_n - 1))) ..][0..2]) |*e| {
-@@ -473,6 +496,7 @@ pub const Cpu = extern struct {
+@@ -482,6 +505,7 @@ pub const Cpu = extern struct {
          }
          if (self.hostPageOf(va)) |page| {
              if (self.isMarked(page)) {
@@ -92,7 +92,7 @@ index 040ab29..4c12154 100644
                  for (&self.priv.tlb_x) |*e| {
                      if (e.gen != 0 and e.tag != invalid_tag and (e.tag << page_shift) +% e.add == page) e.gen = self.newGen();
                  }
-@@ -1083,7 +1107,7 @@ comptime {
+@@ -1134,7 +1158,7 @@ comptime {
      std.debug.assert(@sizeOf(usize) == 8); // pointer field in kw_cpu
      std.debug.assert(@sizeOf(Cpu) <= cpu_size);
      // harness.zig reads this layout
@@ -101,11 +101,11 @@ index 040ab29..4c12154 100644
      if (stats_on) std.debug.assert(jc.Jx.end <= 64);
      std.debug.assert(cpu_size == c.KW_CPU_SIZE);
      std.debug.assert(abi_version == c.KW_ABI_VERSION);
-@@ -1124,6 +1148,7 @@ pub fn cpuInit(cpu: *Cpu) void {
+@@ -1176,6 +1200,7 @@ pub fn cpuInit(cpu: *Cpu) void {
  }
  
  pub fn setPgd(cpu: *Cpu, pgd: u64) void {
 +    prof(cpu, Prof.set_pgd, 1);
      cpu.pgd = pgd;
-     cpu.flushAll();
+     cpu.flushAllKeep(); // not flushAll: no code changed; aot.validate compares the frames behind each page instead
      cpu.priv.hart.resv = core.no_resv;

@@ -14,6 +14,9 @@
 #define IMPORT(n) __attribute__((import_module("xnu_smp"), import_name(n)))
 #endif
 
+#if XNU_SMP_KERNEL
+IMPORT("flush_range_pgd") void xnu_smp_flush_range_pgd(smp_u64 root, smp_u64 start, smp_u64 end);
+#endif
 IMPORT("flush_range") void xnu_smp_flush_range(smp_u64 start, smp_u64 end);
 IMPORT("flush_all") void xnu_smp_flush_all(void);
 IMPORT("rpc_serve") void xnu_smp_rpc_serve(void);
@@ -22,6 +25,32 @@ IMPORT("now") smp_u64 xnu_smp_now(void);
 IMPORT("fail") void xnu_smp_fail(const char *what, smp_u64 a, smp_u64 b);
 
 EXPORT struct xnu_smp xnu_smp_area;
+
+/*
+ * Per-CPU cached ASID roots (written in xnu_smp_set_root and read in xnu_smp_shootdown, both under the kernel lock).
+ * Superset of kwemu's 16-slot ASID table so inactive cached ASIDs on other CPUs always receive deferred shootdowns.
+ */
+#define XNU_SMP_CACHED_ROOTS 16
+static struct {
+	smp_u64 roots[XNU_SMP_CACHED_ROOTS];
+	smp_u32 count;  /* 0..16, or >16 meaning overflow (conservatively matches any root) */
+} cached_roots[XNU_SMP_MAX_CPUS];
+static smp_u64 ring_root[XNU_SMP_MAX_CPUS][XNU_SMP_RING];
+
+static int
+cpu_has_cached_root(smp_u32 c, smp_u64 root)
+{
+	smp_u32 n = cached_roots[c].count;
+	if (n > XNU_SMP_CACHED_ROOTS) {
+		return 1;
+	}
+	for (smp_u32 i = 0; i < n; i++) {
+		if (cached_roots[c].roots[i] == root) {
+			return 1;
+		}
+	}
+	return 0;
+}
 
 /*
  * This CPU's number, in a wasm global: one per instance, so one per CPU. (In assembly: LLVM 18 takes
@@ -51,6 +80,7 @@ get_self(void)
 #define fence()          __atomic_thread_fence(__ATOMIC_SEQ_CST)
 #define wait32(p, v, ns) __builtin_wasm_memory_atomic_wait32((int *)(p), (int)(v), (ns))
 #define notify(p)        ((void)__builtin_wasm_memory_atomic_notify((int *)(p), 1))
+#define notify_all(p)    ((void)__builtin_wasm_memory_atomic_notify((int *)(p), -1))
 
 EXPORT void
 xnu_smp_init(smp_u32 ncpus)
@@ -194,17 +224,25 @@ locked(int waited)
 		ME->n_handoff++;
 		ME->t_gap += ME->t_acq - ((smp_u64)S->pad[0] | (smp_u64)S->pad[1] << 32);
 	}
+#else
+	(void)waited;
 #endif
-	S->lock_gen++;
-	if (S->last_owner == 1 + self && load(&S->waiters)) {
+	int same = (S->last_owner == 1 + self);
+	store(&S->lock_gen, S->lock_gen + 1);
+	if (load(&S->pad[2])) {
+		notify_all(&S->lock_gen);
+	}
+	if (same && load(&S->waiters)) {
 		S->in_a_row++;
 	} else {
 		S->last_owner = 1 + self;
 		S->in_a_row = 0;
 	}
 	ME->n_lock++;
-	for (smp_u32 i = 0; i < S->ctx_count; i++) {
-		*(smp_u64 *)(unsigned long)S->ctx_addr[i] = ME->ctx[i];
+	if (!same) {
+		for (smp_u32 i = 0; i < S->ctx_count; i++) {
+			*(smp_u64 *)(unsigned long)S->ctx_addr[i] = ME->ctx[i];
+		}
 	}
 }
 
@@ -229,9 +267,18 @@ xnu_smp_lock(void)
 	fuzz_point();
 	if (load(&S->waiters) && load(&S->last_owner) == 1 + self && load(&S->in_a_row) >= LOCK_IN_A_ROW) {
 		smp_u32 gen = load(&S->lock_gen);
+		add(&S->pad[2], 1);
 		for (smp_u32 i = 0; i < 5 && load(&S->waiters) && load(&S->lock_gen) == gen; i++) {
+			smp_u32 seen = load(&ME->irq);
+			if (seen & (XNU_SMP_KICK | XNU_SMP_RPC)) {
+				answer_unlocked(seen);
+			}
+			if (load(&S->lock_gen) != gen) {
+				break;
+			}
 			wait32(&S->lock_gen, gen, 20000);
 		}
+		add(&S->pad[2], -1);
 	}
 	for (smp_u32 i = 0; i < 20; i++) {
 		if (load(&S->lock) == 0 && try_lock()) {
@@ -245,6 +292,14 @@ xnu_smp_lock(void)
 			locked(1);
 			ME->t_lock += xnu_smp_now() - t0;
 			return;
+		}
+		if ((i & 31) == 0) {
+			smp_u32 seen = load(&ME->irq);
+			if (seen & XNU_SMP_RPC) {
+				answer_unlocked(seen);
+			} else if (seen & XNU_SMP_STOP) {
+				xnu_smp_stopped();
+			}
 		}
 	}
 	add(&S->waiters, 1);
@@ -319,9 +374,11 @@ xnu_smp_spin_yield(void)
 	}
 	xnu_smp_unlock();
 	if (load(&S->waiters)) {
+		add(&S->pad[2], 1);
 		for (smp_u32 i = 0; i < 20 && load(&S->lock_gen) == gen; i++) {
-			wait32(&S->lock_gen, gen, 20000);       /* nobody notifies it: a bounded pause */
+			wait32(&S->lock_gen, gen, 20000);
 		}
+		add(&S->pad[2], -1);
 	} else {
 		wait32(&S->waiters, 0, 20000);
 	}
@@ -442,7 +499,12 @@ answer_flush(void)
 	}
 	if (req - ack <= XNU_SMP_RING) {
 		for (smp_u32 r = ack + 1; r != req + 1; r++) {
+#if XNU_SMP_KERNEL
+			xnu_smp_flush_range_pgd(ring_root[self][r % XNU_SMP_RING],
+			    ME->ring[r % XNU_SMP_RING].start, ME->ring[r % XNU_SMP_RING].end);
+#else
 			xnu_smp_flush_range(ME->ring[r % XNU_SMP_RING].start, ME->ring[r % XNU_SMP_RING].end);
+#endif
 		}
 	}
 	if (load(&ME->flush_req) - ack > XNU_SMP_RING) {
@@ -451,6 +513,9 @@ answer_flush(void)
 	}
 	ME->n_flush_done++;
 	store(&ME->flush_ack, req);
+	if (load(&ME->pad0)) {
+		notify(&ME->flush_ack);
+	}
 }
 
 static smp_u32
@@ -514,9 +579,27 @@ xnu_smp_user_reenter(void)
 EXPORT void
 xnu_smp_set_root(smp_u64 root)
 {
+	/* With ASID-tagged TLBs, kw_set_pgd keeps cached translations: drain any pending shootdowns first. */
+	if (load(&ME->flush_req) != ME->flush_ack) {
+		answer_flush();
+	}
+	if (root != 0 && cached_roots[self].count <= XNU_SMP_CACHED_ROOTS) {
+		int found = 0;
+		for (smp_u32 i = 0; i < cached_roots[self].count; i++) {
+			if (cached_roots[self].roots[i] == root) {
+				found = 1;
+				break;
+			}
+		}
+		if (!found) {
+			if (cached_roots[self].count < XNU_SMP_CACHED_ROOTS) {
+				cached_roots[self].roots[cached_roots[self].count++] = root;
+			} else {
+				cached_roots[self].count = XNU_SMP_CACHED_ROOTS + 1;
+			}
+		}
+	}
 	store(&ME->root, root);
-	/* the kw_set_pgd that follows (no user code before it) drops every translation: what was asked so far is done */
-	store(&ME->flush_ack, load(&ME->flush_req));
 }
 
 EXPORT void
@@ -534,17 +617,24 @@ xnu_smp_shootdown(smp_u64 root, smp_u64 start, smp_u64 end)
 	fence();        /* the page-table stores before this, as everyone sees them */
 	for (smp_u32 c = 0; c < S->ncpus; c++) {
 		struct xnu_smp_cpu *p = CPU(c);
-		if (c == self || !load(&p->online) || (root != 0 && load(&p->root) != root)) {
+		if (c == self || !load(&p->online)) {
+			continue;
+		}
+		int active = (root == 0 || load(&p->root) == root);
+		if (!active && !cpu_has_cached_root(c, root)) {
 			continue;
 		}
 		/* the only requester is this CPU (the lock), so req moves only here */
 		mine[c] = p->flush_req + 1;
+		ring_root[c][mine[c] % XNU_SMP_RING] = root;
 		p->ring[mine[c] % XNU_SMP_RING].start = start;
 		p->ring[mine[c] % XNU_SMP_RING].end = end;
 		store(&p->flush_req, mine[c]);
-		asked |= 1u << c;
-		if (load(&p->in_user)) {
-			or_(&p->irq, XNU_SMP_FLUSH);    /* kwemu polls the word; nobody blocks on it in user code */
+		if (active) {
+			asked |= 1u << c;
+			if (load(&p->in_user)) {
+				or_(&p->irq, XNU_SMP_FLUSH);    /* kwemu polls the word; nobody blocks on it in user code */
+			}
 		}
 		ME->n_flush_sent++;
 	}
@@ -570,7 +660,11 @@ xnu_smp_shootdown(smp_u64 root, smp_u64 start, smp_u64 end)
 				xnu_smp_stopped();
 			}
 			if (n > 2000) {
-				wait32(&p->flush_ack, mine[c] - 1, 50000);
+				store(&p->pad0, 1);
+				if (load(&p->in_user) && load(&p->flush_ack) != mine[c]) {
+					wait32(&p->flush_ack, mine[c] - 1, 50000);
+				}
+				store(&p->pad0, 0);
 			}
 		}
 	}

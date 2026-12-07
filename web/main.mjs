@@ -220,8 +220,15 @@ export function startXnu(ui) {
     setState('running'); setPhase('browser');
     setStatus('Checking this browser', { phase: 'browser' });
     // a desktop needs WebGPU: stop before anything is downloaded, say what is missing (?force: boot anyway)
-    if (desktopBoot(q) && !q.has('force')) {
-      xnu.compat.gpu = await probeInWorker({ gpu: true });
+    // Run the GPU and (when explicitly asked via ?probe=memory) capability Worker probes concurrently.
+    // Normal boots run probeWorker() inside worker.mjs in parallel with kernel fetch/compile instead of spawning a throwaway Worker first.
+    const wantGpuProbe = desktopBoot(q) && !q.has('force');
+    const wantProbe = q.get('probe') !== '0';
+    const wantMemProbe = q.get('probe') === 'memory';
+    const gpuProbeP = wantGpuProbe ? probeInWorker({ gpu: true }) : null;
+    const memProbeP = wantMemProbe ? (capsProbe ??= probeInWorker({ memory: true })) : null;
+    if (gpuProbeP) {
+      xnu.compat.gpu = await gpuProbeP;
       const no = gpuBlocker(xnu.compat.gpu);
       if (no) {
         worker?.terminate(); worker = null;
@@ -231,11 +238,10 @@ export function startXnu(ui) {
         return;
       }
     }
-    // ?probe=0: skip the Worker probe; ?probe=memory: also measure how far memory64 grows (slow in WebKit)
-    xnu.compat.caps = q.get('probe') === '0' ? {} : await (capsProbe ??= probeInWorker({ memory: q.get('probe') === 'memory' }));
+    xnu.compat.caps = memProbeP ? await memProbeP : (capsProbe || {});
     if (diskStats) new Float64Array(diskStats).fill(0);
     const mode = queryMode || ui.mode?.() || 'single';
-    msg = { ...msg, diskStats, compat: page, caps: xnu.compat.caps,
+    msg = { ...msg, diskStats, compat: page, caps: xnu.compat.caps, needProbe: wantProbe && !Object.keys(xnu.compat.caps).length,
       fallback: pl.fallback && { ...pl.fallback, kernelUrl: new URL(pl.fallback.kernelUrl, location.href).href, kwemuUrl: new URL(pl.fallback.kwemuUrl, location.href).href } };
     if (q.has('snapshot') || resumeWanted) env.XNU_YIELD = '1';   // the kernel's loop must yield for a save request to arrive (web/worker.mjs)
     worker?.terminate();
@@ -296,6 +302,9 @@ export function startXnu(ui) {
         setStatus(m.ok ? `Resumed the saved machine in ${(m.ms / 1000).toFixed(1)} s` : `Not resumed: ${m.why}`);
         emit('resume', m);
         if (m.ok && !xnu.ready) { xnu.ready = true; setPhase('ready'); }   // the machine was at its prompt when saved (the kernel's own resume line follows it)
+      } else if (m.type === 'caps') {
+        capsProbe = m.caps;
+        xnu.compat.caps = m.caps;
       } else if (m.type === 'build') {   // the Worker fell back to another kernel build (web/compat.mjs plan)
         xnu.compat.plan = { ...xnu.compat.plan, build: m.build };
       } else if (m.type === 'status') {

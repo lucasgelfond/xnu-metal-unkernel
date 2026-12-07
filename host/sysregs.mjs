@@ -16,7 +16,7 @@ const CTL_ENABLE = 1n, CTL_IMASK = 2n, CTL_ISTATUS = 4n;
 
 // Several CPUs (host/smp): each has its own register file; irqLine(): its pending word says an interrupt is raised;
 // cpu: its number; onDeadline(ticks or null): its timer, as the others see it.
-export function makeSysregs({ now24MHz, trace = false, log = console.log, realtime = () => false, sleep = null, irqLine = null, cpu = 0, onDeadline = null } = {}) {
+export function makeSysregs({ now24MHz, now24MHzBig = null, trace = false, log = console.log, realtime = () => false, sleep = null, irqLine = null, cpu = 0, onDeadline = null } = {}) {
   const regs = new Map(Object.entries({
     // Apple implementer (0x61), an M1-class part; XNU reads it to pick CPU
     // family quirks (osfmk/arm/cpuid.c)
@@ -47,17 +47,17 @@ export function makeSysregs({ now24MHz, trace = false, log = console.log, realti
   // PSTATE.DAIF: the kernel keeps it in linear memory (port/raw/wasm_sysreg.c,
   // xnu_wasm_daif); bindDaif() points these at it. Until then: the map.
   let daifGet = () => regs.get('DAIF'), daifSet = (v) => regs.set('DAIF', v);
+  let cntvCtl = CTL_ENABLE;
   const seen = new Set();
   let skew = 0;                 // ticks skipped while idle (Node: virtual time)
-  const counter = () => BigInt(Math.floor(now24MHz())) + BigInt(skew);
+  let skewBig = 0n;
+  const counter = now24MHzBig ? () => (skewBig === 0n ? now24MHzBig() : now24MHzBig() + skewBig)
+    : () => (skewBig === 0n ? BigInt(Math.floor(now24MHz())) : BigInt(Math.floor(now24MHz())) + skewBig);
   let deadline = null;          // CNTV compare value (absolute ticks)
   let irq = false;
   const irqNow = irqLine ?? (() => irq);
-  const publish = () => { if (onDeadline) { const c = regs.get('CNTV_CTL_EL0'); onDeadline((c & CTL_ENABLE) && !(c & CTL_IMASK) ? deadline : null); } };
-  const timerFiring = () => {
-    const ctl = regs.get('CNTV_CTL_EL0');
-    return (ctl & CTL_ENABLE) !== 0n && deadline !== null && counter() >= deadline;
-  };
+  const publish = () => { if (onDeadline) onDeadline((cntvCtl & CTL_ENABLE) && !(cntvCtl & CTL_IMASK) ? deadline : null); };
+  const timerFiring = () => (cntvCtl & CTL_ENABLE) !== 0n && deadline !== null && counter() >= deadline;
   const sr = {
     regs,
     counter,
@@ -69,11 +69,9 @@ export function makeSysregs({ now24MHz, trace = false, log = console.log, realti
         case 'CNTV_TVAL_EL0':
           return deadline === null ? 0n : BigInt.asUintN(32, deadline - counter());
         case 'CNTV_CTL_EL0':
-          return (regs.get(name) & ~CTL_ISTATUS) | (timerFiring() ? CTL_ISTATUS : 0n);
-        case 'ISR_EL1': {   // what is asserted, masked or not (WFI with interrupts masked waits on it)
-          const ctl = regs.get('CNTV_CTL_EL0');
-          return (irqNow() ? DAIF_I : 0n) | (!(ctl & CTL_IMASK) && timerFiring() ? DAIF_F : 0n);
-        }
+          return (cntvCtl & ~CTL_ISTATUS) | (timerFiring() ? CTL_ISTATUS : 0n);
+        case 'ISR_EL1':   // what is asserted, masked or not (WFI with interrupts masked waits on it)
+          return (irqNow() ? DAIF_I : 0n) | (!(cntvCtl & CTL_IMASK) && timerFiring() ? DAIF_F : 0n);
         case 'DAIF': return daifGet();
       }
       if (!regs.has(name)) {
@@ -92,10 +90,10 @@ export function makeSysregs({ now24MHz, trace = false, log = console.log, realti
         case 'DAIF': daifSet(v); return;
         case 'CNTV_TVAL_EL0': deadline = counter() + BigInt.asIntN(32, v & 0xffffffffn); publish(); return;
         case 'CNTV_CVAL_EL0': deadline = v; publish(); return;
+        case 'CNTV_CTL_EL0': cntvCtl = v; regs.set(name, v); publish(); return;
       }
       if (trace && !regs.has(name) && !seen.has(name)) { seen.add(name); log(`[sysreg] write of unmodelled ${name} = 0x${v.toString(16)}`); }
       regs.set(name, v);
-      if (name === 'CNTV_CTL_EL0') publish();
     },
     setIrq(level) { irq = !!level; },
     // snapshots (host/kernel.mjs): the registers, the timer, the IRQ line and
@@ -108,7 +106,9 @@ export function makeSysregs({ now24MHz, trace = false, log = console.log, realti
     load(s, skewOf = null) {
       regs.clear();
       for (const [k, v] of s.regs) regs.set(k, BigInt(v));
-      skew = skewOf ?? Number(BigInt(s.counter) - BigInt(Math.floor(now24MHz())));
+      cntvCtl = regs.get('CNTV_CTL_EL0') ?? CTL_ENABLE;
+      skew = skewOf ?? Number(BigInt(s.counter) - (now24MHzBig ? now24MHzBig() : BigInt(Math.floor(now24MHz()))));
+      skewBig = BigInt(skew);
       deadline = s.deadline === null ? null : BigInt(s.deadline);
       irq = !!s.irq;
       publish();
@@ -116,19 +116,25 @@ export function makeSysregs({ now24MHz, trace = false, log = console.log, realti
     skewTicks() { return skew; },
     bindDaif(get, set) { daifGet = get; daifSet = set; },
     skipped() { return skew; },   // ticks the clock jumped while idle (virtual time)
-    debug() { return `daif 0x${daifGet().toString(16)} ctl 0x${regs.get('CNTV_CTL_EL0').toString(16)} deadline ${deadline === null ? 'none' : (deadline - counter()).toString() + ' ticks away'} irq ${irq}`; },
+    debug() { return `daif 0x${daifGet().toString(16)} ctl 0x${cntvCtl.toString(16)} deadline ${deadline === null ? 'none' : (deadline - counter()).toString() + ' ticks away'} irq ${irq}`; },
     // 0: nothing unmasked is asserted, 1: IRQ, 2: FIQ (timer)
     pending() {
       const daif = daifGet();
-      const ctl = regs.get('CNTV_CTL_EL0');
-      if (!(daif & DAIF_F) && !(ctl & CTL_IMASK) && timerFiring()) return 2;
+      if (!(daif & DAIF_F) && !(cntvCtl & CTL_IMASK) && timerFiring()) return 2;
       if (!(daif & DAIF_I) && irqNow()) return 1;
       return 0;
     },
+    // EL0 runs with IRQ/FIQ unmasked (even though xnu_wasm_daif holds EL1's mask while in user mode):
+    // returns current counter when no interrupt/timer is pending, or -1n when the kernel must handle one.
+    userBudgetCheck() {
+      const now = counter();
+      if (!(cntvCtl & CTL_IMASK) && (cntvCtl & CTL_ENABLE) !== 0n && deadline !== null && now >= deadline) return -1n;
+      if (irqNow()) return -1n;
+      return now;
+    },
     // several CPUs: ticks until this CPU's timer (0: it fires), null: none armed
     untilTimer() {
-      const ctl = regs.get('CNTV_CTL_EL0');
-      if (deadline === null || !(ctl & CTL_ENABLE) || (ctl & CTL_IMASK)) return null;
+      if (deadline === null || !(cntvCtl & CTL_ENABLE) || (cntvCtl & CTL_IMASK)) return null;
       const d = deadline - counter();
       return d > 0n ? d : 0n;
     },
@@ -137,14 +143,14 @@ export function makeSysregs({ now24MHz, trace = false, log = console.log, realti
     // realtime(): the host wants real time now (network traffic): no skip
     idle() {
       if (irq || timerFiring()) return true;
-      const ctl = regs.get('CNTV_CTL_EL0');
-      if (deadline === null || !(ctl & CTL_ENABLE) || (ctl & CTL_IMASK)) return false;
+      if (deadline === null || !(cntvCtl & CTL_ENABLE) || (cntvCtl & CTL_IMASK)) return false;
       if (realtime()) {
         // real time: wait for the timer (or a wake-up, e.g. a key) instead of spinning
         if (sleep) sleep(Math.min(20, Number(deadline - counter()) / 24000));
         return true;
       }
       skew += Number(deadline - counter());
+      skewBig = BigInt(skew);
       return true;
     },
   };

@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xnu-wasm <xnu-wasm@localhost>
+Date: Sat, 6 Dec 2026 11:15:00 -0300
+Subject: [PATCH] wasm: line-buffer serial console writes in pe_serial.c
+
+Buffer single-byte cnputc writes in a 256-byte buffer flushed on CR/LF,
+buffer full, console_read, xnu_wasm_log, and xnu_wasm_halt. Cuts ~13,000
+1-byte WASM->JS console crossings per boot down to ~250.
+
+---
+diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
+index fe6a838..f2d4765 100644
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -133,6 +133,19 @@ __attribute__((import_module("xnu_host"), import_name("console_read")))
+ extern int xnu_wasm_host_console_read(void);   /* -1 when nothing is pending */
+ 
+ static int wasm_serial_pending = -1;
++static char wasm_con_buf[256];
++static unsigned wasm_con_len = 0;
++
++void
++xnu_wasm_console_flush(void)
++{
++	unsigned n = wasm_con_len;
++	if (n == 0) {
++		return;
++	}
++	wasm_con_len = 0;
++	xnu_wasm_host_console_write(wasm_con_buf, n);
++}
+ 
+ static void
+ wasm_serial_init(void)
+@@ -148,12 +161,16 @@ wasm_serial_transmit_ready(void)
+ static void
+ wasm_serial_transmit_data(uint8_t c)
+ {
+-	xnu_wasm_host_console_write((const char *)&c, 1);
++	wasm_con_buf[wasm_con_len++] = (char)c;
++	if (c == '\n' || c == '\r' || wasm_con_len >= sizeof(wasm_con_buf)) {
++		xnu_wasm_console_flush();
++	}
+ }
+ 
+ static unsigned int
+ wasm_serial_receive_ready(void)
+ {
++	xnu_wasm_console_flush();
+ 	if (wasm_serial_pending < 0) {
+ 		wasm_serial_pending = xnu_wasm_host_console_read();
+ 	}

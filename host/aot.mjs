@@ -19,13 +19,13 @@
 // XNU_AOT_MAX_WORDS (400000) the most code in one module (the threshold doubles for every snapshot over it).
 // createAot returns kwemu's imports (unkernel.kw_host_aot*) and afterRun(), to call after each kw_run.
 const NODE = typeof globalThis.process?.versions?.node === 'string' && typeof globalThis.WorkerGlobalScope === 'undefined';
-const SHARED_CACHE = 0x1_8000_0000n, SLIDE_MAX = 0x1000_0000n, SLIDE_STEP = 0x4000n;   // the shared region's start; the slide's range and grain
+const SHARED_CACHE = 0x1_8000_0000n, SLIDE_MAX = 0x4000_0000n, SLIDE_STEP = 0x4000n;   // the shared region's start; the slide's range and grain
 
-export function createAot({ env = {}, log, worker: makeWorker, kwemuBytes, caps, smp = null }) {
+export function createAot({ env = {}, log, worker: makeWorker, kwemuBytes, kwTag = null, caps, smp = null }) {
   const on = env.XNU_AOT === '1';
   const cpuNo = smp?.cpu ?? 0, ncpus = smp?.ncpus ?? 1;
   let bytesArea = 0, kw = null, mem = null, kwTable = null, aot = null, big = true, cpu0 = null, area = 0n, word = 0n, specBuf = 0n;
-  let w = null, port = null, inFlight = 0, pending = null, next = 0, gap = Number(env.XNU_AOT_MS ?? 4000), seq = 0;
+  let w = null, port = null, smpAttached = false, inFlight = 0, pending = null, next = 0, gap = Number(env.XNU_AOT_MS ?? 4000), seq = 0;
   let ident = null, identSent = false, identTries = 0, identAt = 0;
   const maxGap = Number(env.XNU_AOT_MAX_MS ?? 60000), threshold = Number(env.XNU_AOT_THRESHOLD ?? 16);
   let curThreshold = threshold;
@@ -43,9 +43,30 @@ export function createAot({ env = {}, log, worker: makeWorker, kwemuBytes, caps,
     else if (m.t === 'log') { if (cpuNo === 0) log(m.text); }
   }
 
+  function startWorker() {
+    if (!on || cpuNo !== 0 || w || !kw?.exports?.kw_aot_area) return;
+    bytesArea = Number(env.XNU_AOT_MIB ?? (ncpus > 1 ? 32 : 64)) << 20;
+    w = makeWorker();
+    w.onmessage = (e) => { if (e.data.err) { stats.failures++; log(`${tag} Worker: ${e.data.err}`); } };
+    w.postMessage({ init: { kwemu: kwemuBytes, kwTag, caps: caps(), shared: !(mem.buffer instanceof ArrayBuffer), mem32: !big, env: aotEnv() } });
+    const ch0 = new MessageChannel();
+    w.postMessage({ attach: 0, port: ch0.port1 }, [ch0.port1]);
+    port = ch0.port2; listen(port, onMsg);
+  }
+
+  function attachSmp() {
+    if (!on || cpuNo !== 0 || smpAttached || !w || !smp?.pool) return;
+    smpAttached = true;
+    for (let c = 1; c < ncpus; c++) {
+      const ch = new MessageChannel();
+      w.postMessage({ attach: c, port: ch.port1 }, [ch.port1]);
+      smp.pool.workers.get(c).postMessage({ type: 'aot-port', port: ch.port2 }, [ch.port2]);
+    }
+  }
+
   function setup(cpu) {
     if (!on || cpu0 !== null || !kw.exports.kw_aot_area) return;
-    const bytes = Number(env.XNU_AOT_MIB ?? 128) << 20;
+    const bytes = Number(env.XNU_AOT_MIB ?? (ncpus > 1 ? 32 : 64)) << 20;
     bytesArea = bytes;
     let page;
     let e1 = null; try { page = mem.grow(B(bytes / 65536)); } catch (x) { e1 = x; try { page = mem.grow(bytes / 65536); } catch (e) { log(`${tag} off: memory does not grow (${e1?.message}; ${e.message}; now ${mem.buffer.byteLength / 1048576} MiB, ${bytes >> 20} MiB wanted)`); return; } }
@@ -60,18 +81,12 @@ export function createAot({ env = {}, log, worker: makeWorker, kwemuBytes, caps,
     specBuf = new BigUint64Array(mem.buffer, Number(word), 1)[0];
     next = performance.now() + gap;
     if (cpuNo === 0) {
-      w = makeWorker();
-      w.onmessage = (e) => { if (e.data.err) { stats.failures++; log(`${tag} Worker: ${e.data.err}`); } };
-      w.postMessage({ init: { kwemu: kwemuBytes, caps: caps(), shared: !(mem.buffer instanceof ArrayBuffer), mem32: !big, env: aotEnv() } });
-      for (let c = 0; c < ncpus; c++) {
-        const ch = new MessageChannel();
-        w.postMessage({ attach: c, port: ch.port1 }, [ch.port1]);
-        if (c === 0) { port = ch.port2; listen(port, onMsg); } else smp.pool.workers.get(c).postMessage({ type: 'aot-port', port: ch.port2 }, [ch.port2]);
-      }
+      startWorker();
+      attachSmp();
     }
     log(`${tag} on: registry ${bytes >> 20} MiB at 0x${area.toString(16)}, threshold ${threshold}, first snapshot in ${gap} ms`);
   }
-  const aotEnv = () => ({ descCap: Math.floor(Math.min(((bytesArea - 8192) >> 3) & ~7, 8 << 20) / 8) - 1024, XNU_AOT_CACHE: env.XNU_AOT_CACHE, XNU_AOT_CACHE_MIB: env.XNU_AOT_CACHE_MIB, XNU_AOT_DIR: env.XNU_AOT_DIR, XNU_AOT_MAX_WORDS: env.XNU_AOT_MAX_WORDS });
+  const aotEnv = () => ({ descCap: Math.floor(Math.min(((bytesArea - 8192) >> 3) & ~7, 8 << 20) / 8) - 1024, XNU_AOT_CACHE: env.XNU_AOT_CACHE, XNU_AOT_CACHE_MIB: env.XNU_AOT_CACHE_MIB, XNU_AOT_DIR: env.XNU_AOT_DIR, XNU_AOT_MAX_WORDS: env.XNU_AOT_MAX_WORDS, XNU_AOT_EAGER: env.XNU_AOT_EAGER });
 
   // The shared cache's slide and UUID: its header (magic "dyld_v1", uuid at 0x58) is at the start of its first mapping,
   // at 0x180000000 + slide, a multiple of 16 KiB below 256 MiB (the kernel draws it at the first process: vm_unix.c).
@@ -103,9 +118,10 @@ export function createAot({ env = {}, log, worker: makeWorker, kwemuBytes, caps,
     const lk = ex.kw_aot_link(cpu0, B(n));
     if (!lk) { stats.failures++; log(`${tag} registry full`); return; }
     const g = (v, t) => new WebAssembly.Global({ value: t }, t === 'i64' ? BigInt(v) : Number(v));
-    const inst = new WebAssembly.Instance(d.module, { env: { memory: mem, table: kwTable, aot, base: g(0, 'i64'), link: g(lk, 'i64'), tbase: g(tbase, big ? 'i64' : 'i32') } });
+    const delta = B(d.delta ?? 0);
+    const inst = new WebAssembly.Instance(d.module, { env: { memory: mem, table: kwTable, aot, base: g(delta, 'i64'), link: g(lk, 'i64'), tbase: g(tbase, big ? 'i64' : 'i32') } });
     kwTable.set(idx(Number(counters()[4])), inst.exports.f); // kwemu's `enter` slot
-    const k = Number(ex.kw_aot_register(cpu0, buf, B(tbase), lk, 0n));
+    const k = Number(ex.kw_aot_register(cpu0, buf, B(tbase), lk, delta));
     for (let i = tbase + n; i < Number(aot.length); i++) aot.set(idx(i), null); // the previous module's functions beyond
     stats.modules++; stats.functions = k; stats.bytes = d.bytes; stats.translateMs += d.translateMs; stats.compileMs += d.compileMs;
     stats.installMs += performance.now() - t0;
@@ -126,7 +142,7 @@ export function createAot({ env = {}, log, worker: makeWorker, kwemuBytes, caps,
     if (!port) return;
     // the shared cache's identity, once: with the first spec (or alone, so that the Worker can translate what an earlier visit kept at once)
     if (!ident && env.XNU_AOT_CACHE !== '0' && identTries < 200 && now >= identAt && kw.exports.kw_aot_peek) {
-      identTries++; identAt = now + 250;
+      identTries++; identAt = now + (identTries < 10 ? 25 : 250);
       const t0 = performance.now();
       ident = findCache();
       if (ident) {
@@ -154,10 +170,12 @@ export function createAot({ env = {}, log, worker: makeWorker, kwemuBytes, caps,
     kw_host_aot_want() {},
   };
   return {
-    imports, stats, afterRun, on,
+    imports, stats, afterRun, attachSmp, on,
     attach(kwInstance, memory, table) {
       kw = kwInstance; mem = memory; kwTable = table;
       try { mem.grow(0n); } catch { big = false; }
+      // Start CPU 0's compile Worker right away so any cached PIC module compiles in parallel with kernel boot.
+      if (on && cpuNo === 0) startWorker();
       // CPUs 1..: CPU 0's host sends this CPU's end of its channel to the Worker (the pool's Worker object)
       if (on && cpuNo > 0) {
         const got = (m) => { if (m?.type === 'aot-port') { port = m.port; listen(port, onMsg); } };

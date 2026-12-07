@@ -29,6 +29,12 @@
 #include <mach/memory_object_types.h>
 
 extern vm_offset_t phystokv(uint64_t pa);   /* wasm_pmap.c: where a physical page's bytes are now */
+extern void xnu_wasm_pmap_note_write_pn(ppnum_t pn);
+
+struct wd_iov {
+	uint64_t addr;
+	uint64_t len;
+};
 
 __attribute__((import_module("xnu_host"), import_name("disk_size")))
 extern uint64_t xnu_host_disk_size(void);
@@ -36,6 +42,10 @@ __attribute__((import_module("xnu_host"), import_name("disk_read")))
 extern int xnu_host_disk_read(void *dst, uint64_t off, uint64_t len);
 __attribute__((import_module("xnu_host"), import_name("disk_write")))
 extern int xnu_host_disk_write(const void *src, uint64_t off, uint64_t len);
+__attribute__((import_module("xnu_host"), import_name("disk_readv")))
+extern int xnu_host_disk_readv(const struct wd_iov *iov, uint32_t count, uint64_t off, uint64_t total);
+__attribute__((import_module("xnu_host"), import_name("disk_writev")))
+extern int xnu_host_disk_writev(const struct wd_iov *iov, uint32_t count, uint64_t off, uint64_t total);
 __attribute__((import_module("xnu_host"), import_name("disk_readonly")))
 extern int xnu_host_disk_readonly(void);
 
@@ -91,21 +101,44 @@ wd_strategy(struct buf *bp)
 	upl_t upl = buf_upl(bp);
 	if (upl != NULL) {
 		/*
-		 * Paging I/O (cluster_io, the compressor's swap files): the UPL's
-		 * pages, each at its current home, without buf_map. Mapping them
-		 * would give a page a second kernel address when it already has one
-		 * (the compressor's segments, swapped out from its own range), which
-		 * this pmap cannot alias.
+		 * Paging I/O (cluster_io, the compressor's swap files): batch up to 64
+		 * segments (1 MiB) per host call, coalescing contiguous physical pages
+		 * so a multi-page UPL issues one host read/write (and one SMP RPC)
+		 * instead of one per 16 KiB page.
 		 */
 		upl_page_info_t *pl = ubc_upl_pageinfo(upl);
 		uint64_t uoff = buf_uploffset(bp);
+		int is_read = (buf_flags(bp) & B_READ) != 0;
+		struct wd_iov iov[64];
 		for (uint64_t done = 0; done < count && err == 0;) {
-			uint64_t at = uoff + done, in = at & PAGE_MASK;
-			uint64_t n = MIN(PAGE_SIZE - in, count - done);
-			char *p = (char *)phystokv(ptoa_64(upl_phys_page(pl, (int)(at >> PAGE_SHIFT)))) + in;
-			err = (buf_flags(bp) & B_READ) ? xnu_host_disk_read(p, off + done, n)
-			    : xnu_host_disk_write(p, off + done, n);
-			done += n;
+			uint32_t niov = 0;
+			uint64_t batch_off = off + done;
+			uint64_t batch_len = 0;
+			while (done < count && niov < 64) {
+				uint64_t at = uoff + done, in = at & PAGE_MASK;
+				uint64_t n = MIN(PAGE_SIZE - in, count - done);
+				ppnum_t pn = upl_phys_page(pl, (int)(at >> PAGE_SHIFT));
+				if (is_read) {
+					xnu_wasm_pmap_note_write_pn(pn);
+				}
+				uint64_t addr = (uint64_t)phystokv(ptoa_64(pn)) + in;
+				if (niov > 0 && iov[niov - 1].addr + iov[niov - 1].len == addr) {
+					iov[niov - 1].len += n;
+				} else {
+					iov[niov].addr = addr;
+					iov[niov].len = n;
+					niov++;
+				}
+				batch_len += n;
+				done += n;
+			}
+			if (niov == 1) {
+				err = is_read ? xnu_host_disk_read((void *)(uintptr_t)iov[0].addr, batch_off, batch_len)
+				    : xnu_host_disk_write((const void *)(uintptr_t)iov[0].addr, batch_off, batch_len);
+			} else {
+				err = is_read ? xnu_host_disk_readv(iov, niov, batch_off, batch_len)
+				    : xnu_host_disk_writev(iov, niov, batch_off, batch_len);
+			}
 		}
 		if (wd_debug) {
 			wd_debug--;
@@ -139,7 +172,7 @@ done:
 static int
 wd_rw(dev_t dev, struct uio *uio, __unused int ioflag)
 {
-	const size_t chunk = 64 * 1024;
+	const size_t chunk = 256 * 1024;
 	int write = uio->uio_rw == UIO_WRITE, err = 0;
 
 	if (minor(dev) != 0 || !wd.ready) {
