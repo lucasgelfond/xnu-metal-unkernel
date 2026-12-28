@@ -1,7 +1,6 @@
-# Build the kernel on Linux, then boot it in headless Chrome (Playwright) on
-# Linux and Windows: tests/browser/boot.spec.ts (the static guests; the HFS+
-# disk cases where mkfs.hfsplus exists). The macOS-disk tests need the
-# owner's Mac (work/macos-cli.dmg) and skip here.
+# Build the kernel on macOS (Xcode provides Apple's iig + DriverKit SDK for
+# IOHIDFamily), typecheck + run Node 24 unit tests, and boot the built kernels
+# in headless Chrome/Firefox/WebKit (Playwright) on Linux and Windows.
 name: browser
 on:
   push:
@@ -11,8 +10,26 @@ concurrency:
   group: browser-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  build:
+  typecheck:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: TypeScript typecheck and Node 24 unit tests
+        run: |
+          npm ci
+          npm run typecheck
+          npm test
+      - name: Build Svelte web UI
+        working-directory: web
+        run: |
+          npm ci --ignore-scripts
+          npm run build
+  build:
+    runs-on: macos-15
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
@@ -22,31 +39,32 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Toolchain (LLVM 18, bison/flex, hfsprogs, binaryen 133)
+      - name: Toolchain (Homebrew LLVM 18, binaryen)
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q clang-18 lld-18 llvm-18 bison flex hfsprogs
-          curl -fsSL https://github.com/WebAssembly/binaryen/releases/download/version_133/binaryen-version_133-x86_64-linux.tar.gz | tar xz -C $HOME
-          echo "$HOME/binaryen-version_133/bin" >> $GITHUB_PATH
+          brew install llvm@18 binaryen
+          echo "/opt/homebrew/opt/llvm@18/bin" >> "$GITHUB_PATH"
+          echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
       - name: Fetch upstreams, build kwemu (scripts/setup.sh)
         run: scripts/setup.sh
       - name: XNU inputs, syntax, objects, trial link (scripts/xnu-triage-all.sh)
         env:
-          XNU_CC: clang-18
+          XNU_CC: /opt/homebrew/opt/llvm@18/bin/clang
         run: scripts/xnu-triage-all.sh
       - name: Boot build (tools/xnu-node/boot-iter.sh)
         env:
-          XNU_CC: clang-18
+          XNU_CC: /opt/homebrew/opt/llvm@18/bin/clang
           XNU_TIMEOUT: '5'
         run: |
+          set -o pipefail
           W=$PWD/work
           bash tools/xnu-node/boot-iter.sh $W/xnugen/cfg $W/triage/objects/obj $W/bi | tail -5
       - name: 32-bit-memory kernel (4 GiB kernel VA, binaryen --memory64-lowering; tools/xnu-link/lower32.sh)
         env:
-          XNU_CC: clang-18
+          XNU_CC: /opt/homebrew/opt/llvm@18/bin/clang
           XNU_TIMEOUT: '5'
           XNU_EXTRA_CFLAGS: -DXNU_WASM_KVA_GIB=4
         run: |
+          set -o pipefail
           W=$PWD/work
           XNU_EXTRA_REBUILD=$PWD/port/kva4-rebuild.txt bash tools/xnu-node/boot-iter.sh $W/xnugen/cfg $W/triage/objects/obj $W/bi4 | tail -3
           bash tools/xnu-link/lower32.sh $W/bi4
