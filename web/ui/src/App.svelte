@@ -6,7 +6,7 @@
   import CodeBlock from './lib/CodeBlock.svelte';
   import Segmented from './lib/Segmented.svelte';
   import Progress from './lib/Progress.svelte';
-  import { loadEngine } from './lib/engine.js';
+  import { loadEngine } from './lib/engine.ts';
 
   const SITE = 'https://xnu-metal-unkernel.lucasgelfond.online';
   const MAKE_DISK = `curl -fsSL ${SITE}/make-disk.sh | bash`;
@@ -31,7 +31,7 @@
   let frames = $state(0), screenContent = $state(false), gpuFrames = $state(0), bootMode = $state(null);
   let dragging = $state(false);
   let confirmClear = $state(false);
-  let saved = $state.raw(null);       // the saved desktop for the chosen file: { bytes, savedAt, mib } (web/snapshot.mjs), or null
+  let saved = $state.raw(null);       // the saved desktop for the chosen file: { bytes, savedAt, mib } (web/snapshot.ts), or null
   let saving = $state(false), saveNote = $state('');
   let failedAt = $state('browser');   // the step a failed boot stopped in
 

@@ -1,13 +1,13 @@
-// The Wisp proxy for xnu-wasm's guest network (src/index.js; deploy/README.md).
+// The Wisp proxy for xnu-wasm's guest network (src/index.ts; deploy/README.md).
 //   npx wrangler dev       local (workerd): ws://localhost:8787/wisp/
 //   npx wrangler deploy    wss://xnu-wasm-wisp.<account subdomain>.workers.dev/wisp/
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "xnu-wasm-wisp",
-  "main": "src/index.js",
+  "main": "src/index.ts",
   "compatibility_date": "2026-11-29",
   "workers_dev": true,
-  // the page's default relay is same-origin /wisp/ (web/main.mjs): route it on the site's host
+  // the page's default relay is same-origin /wisp/ (web/main.ts): route it on the site's host
   "routes": [
     { "pattern": "xnu-metal-unkernel.lucasgelfond.online/wisp/*", "zone_name": "lucasgelfond.online" },
     { "pattern": "xnu-wasm.lucasgelfond.online/wisp/*", "zone_name": "lucasgelfond.online" }   // the old name, kept working

@@ -7,7 +7,7 @@
 #   XNU_EXTRA_CFLAGS=-DXNU_WASM_KVA_GIB=4 XNU_EXTRA_REBUILD=port/kva4-rebuild.txt \
 #     bash tools/xnu-node/boot-iter.sh CFG OBJ OUT
 # (mach/arm/vm_param.h; smaller zone and IOKit pageable maps, DRAM <= 1 GiB).
-# Usage: lower32.sh OUT   -> OUT/xnu32.wasm, OUT/kwemu32.wasm (web/compat.mjs plan() loads
+# Usage: lower32.sh OUT   -> OUT/xnu32.wasm, OUT/kwemu32.wasm (web/compat.ts plan() loads
 # them where memory64 is missing, or with ?w32=1). kwemu's JIT tier emits memory64 modules,
 # so the page turns it off for this build (XNU_JIT=0).
 set -euo pipefail

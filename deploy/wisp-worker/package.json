@@ -7,7 +7,7 @@
     "dev": "wrangler dev",
     "check": "wrangler deploy --dry-run --outdir .wrangler/dry-run",
     "deploy": "wrangler deploy",
-    "smoke": "node smoke.mjs"
+    "smoke": "node smoke.ts"
   },
   "devDependencies": { "wrangler": "4.73.0" }
 }

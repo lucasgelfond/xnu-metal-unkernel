@@ -44,6 +44,6 @@ EV
 df -h "$R/work" | awk 'NR == 2 { gsub("Gi", "", $4); if ($4 + 0 < 4) { print "guest-test: less than 4 GiB free"; exit 1 } }'
 cp -c "$IMG" "$S/disk.img"
 XNU_INPUT_EVENTS="$S/events.txt" XNU_INPUT_ON="hidprobe: ready" XNU_TIMEOUT=${XNU_TIMEOUT:-900} XNU_DRAM_MIB=${XNU_DRAM_MIB:-2048} \
-  XNU_BOOTARGS="-s ${HID_BOOTARGS:-}" "$N" "$R/tools/xnu-node/run.mjs" "$K" --boot --disk "$S/disk.img" --input "$S/in.txt" > "$S/guest.log" 2>&1 || true
+  XNU_BOOTARGS="-s ${HID_BOOTARGS:-}" "$N" "$R/tools/xnu-node/run.ts" "$K" --boot --disk "$S/disk.img" --input "$S/in.txt" > "$S/guest.log" 2>&1 || true
 rm -f "$S/disk.img"
 tr -d '\r' < "$S/guest.log" | grep -a "hidprobe\|xnu-wasm: HID\|IOHID\|panic\|crash:" | grep -v "^/usr/local/bin/hidprobe\|echo " | head -${HID_LINES:-80}

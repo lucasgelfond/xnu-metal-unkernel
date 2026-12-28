@@ -31,7 +31,7 @@ chmod +x "$S/inj/usr/local/bin/isadig"
 	printf '%s\n' "sysctl hw.optional.arm | sed 's/^/O /'"
 } > "$S/in.txt"
 cp -c "$R/work/macos-cli.img" "$S/disk.img"
-XNU_TIMEOUT=${XNU_TIMEOUT:-1200} XNU_BOOTARGS=-s "$N" "$R/tools/xnu-node/run.mjs" "$K" --boot --disk "$S/disk.img" --input "$S/in.txt" > "$S/guest.log" 2>&1 || true
+XNU_TIMEOUT=${XNU_TIMEOUT:-1200} XNU_BOOTARGS=-s "$N" "$R/tools/xnu-node/run.ts" "$K" --boot --disk "$S/disk.img" --input "$S/in.txt" > "$S/guest.log" 2>&1 || true
 grep -a "illegal instruction\|crash:" "$S/guest.log" | sort | uniq -c | head -20 || true
 tr -d '\r' < "$S/guest.log" | grep -a "^O " | sed 's/^O //' > "${ISA_SYSCTL_OUT:-/dev/null}" || true
 if [ $# -eq 0 ]; then

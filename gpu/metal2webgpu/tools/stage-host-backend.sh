@@ -1,7 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
 # The XnuCpuMetal bundle with the host-GPU backend (gpu/metal2webgpu/guest:
-# libxnu_m2v.dylib encoding for host/gpu.mjs instead of metal2vulkan + lavapipe)
+# libxnu_m2v.dylib encoding for host/gpu.ts instead of metal2vulkan + lavapipe)
 # onto a never-booted disk image (as tools/xnu-gpu/stage.sh does for the CPU
 # bundle), plus optional extra files into /usr/local/bin.
 #   gpu/metal2webgpu/tools/stage-host-backend.sh IMG [FILE...]
@@ -35,5 +35,5 @@ if [ -f "$WS" ]; then
 	/usr/libexec/PlistBuddy -c 'Add :EnvironmentVariables:CA_DISABLE_GENERIC_SHADERS string 1' "$WS"
 fi
 hdiutil detach "$MNT" -quiet
-node "$REPO/tools/xnu-node/hfs-rootown.mjs" "$IMG" --from "$(id -u):$(id -g)" | tail -1
+node "$REPO/tools/xnu-node/hfs-rootown.ts" "$IMG" --from "$(id -u):$(id -g)" | tail -1
 echo "stage-host-backend: $IMG: XnuCpuMetal.bundle (host GPU backend)"

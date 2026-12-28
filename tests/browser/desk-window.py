@@ -1,4 +1,4 @@
-# Used with tests/browser/chrome-desk.mjs (its --out directory): python3 desk-window.py OUT te1
+# Used with tests/browser/chrome-desk.ts (its --out directory): python3 desk-window.py OUT te1
 # window.py DIR PREFIX: the first screenshot PREFIX-NNN.png (NNN = s) where the guest display shows a TextEdit-sized white window:
 # share of near-white pixels (all channels > 240) inside the display over 12 % (a window's body is ~25 %; wallpaper, Dock and menu
 # bar stay under 3 %). Prints the series sparsely and the first time; check that frame by eye.

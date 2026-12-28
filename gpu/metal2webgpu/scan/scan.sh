@@ -12,7 +12,7 @@ T=$(mktemp -d "${TMPDIR:-/tmp}/scan.XXXXXX"); trap 'rm -rf "${T:?}"' EXIT
 cp "$HERE/scan.rs" "$A/patched/examples/"
 (cd "$A/patched" && CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$T/target} AIRWGSL_INTRINSICS=$A/intrinsics.toml cargo build -q --release --example scan)
 { find /System/Library /System/iOSSupport/System/Library /usr/lib -name '*.metallib' 2>/dev/null || true; } | sort > "$T/libs.txt"   # (directories it may not read)
-"$N" "$HERE/hostcaps.mjs" 2>/dev/null > "$T/caps.json"
+"$N" "$HERE/hostcaps.ts" 2>/dev/null > "$T/caps.json"
 AW_FEATURES=$("$N" -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).features.join(","))' "$T/caps.json")
 AW_WGSL=$("$N" -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).wgsl_language_features.join(","))' "$T/caps.json")
 export AW_FEATURES AW_WGSL

@@ -3,13 +3,13 @@
 #
 #   deploy/build-site.sh [OUT]            (default: deploy/site, git-ignored)
 #
-# The layout is the one web/serve.mjs serves, so the page works unchanged:
-#   /main.mjs /worker.mjs /multiuser-prep.sh               web/
-#   /host/*.mjs                                            host/ (worker.mjs: ../host/kernel.mjs)
-#   /build/xnu.wasm /build/kwemu.wasm                      $XNU_BUILD (web/compat.mjs plan: build/xnu.wasm,
+# The layout is the one web/serve.ts serves, so the page works unchanged:
+#   /main.ts /worker.ts /multiuser-prep.sh               web/
+#   /host/*.ts                                             host/ (worker.ts: ../host/kernel.ts)
+#   /build/xnu.wasm /build/kwemu.wasm                      $XNU_BUILD (web/compat.ts plan: build/xnu.wasm,
 #   /build/xnu32.wasm /build/kwemu32.wasm                  or the 32-bit-memory ones, tools/xnu-link/lower32.sh)
 #   /build/shared/{xnu,xnu-cpu,kwemu,kwemu-cpu}.wasm       $XNU_SMP_BUILD/shared: the several-CPU kernel ?cpus=N (and a desktop
-#                                                          boot's default, web/compat.mjs defaultCpus) loads
+#                                                          boot's default, web/compat.ts defaultCpus) loads
 #   /vendor/*.mjs                                          work/vendor (worker.mjs: /vendor/net.mjs)
 #   /index.html /compat.html /assets/                      the Svelte build of web/ui, made here (Vite writes
 #                                                          into the output), xterm.js and Svelte bundled in
@@ -25,7 +25,7 @@
 #   /licenses/ /source/                                    license texts; corresponding source
 #   _headers _routes.json                       Pages: COOP/COEP everywhere, wasm type, ...
 # Pages caps a file at 25 MiB: larger ones (xnu.wasm, xnu-cpu.wasm: 26-29 MB) are split into
-# parts and served whole by the Pages Functions deploy/functions/build/[name].js and build/shared/[name].js.
+# parts and served whole by the Pages Functions deploy/functions/build/[name].ts and build/shared/[name].ts.
 # The served xnu.wasm and kwemu.wasm get a "license" custom section saying
 # where their source is (APSL-2.0 section 2.3: "in the code itself").
 #
@@ -53,11 +53,11 @@ cd "$ROOT"
 
 die() { echo "build-site: $*" >&2; exit 1; }
 need() { local f; for f in "$@"; do [ -e "$f" ] || die "missing $f${HINT:+ ($HINT)}"; done; }
-HINT= need web/main.mjs web/worker.mjs web/multiuser-prep.sh scripts/make-disk.sh THIRD_PARTY_NOTICES.md
+HINT= need web/main.ts web/worker.ts web/multiuser-prep.sh scripts/make-disk.sh THIRD_PARTY_NOTICES.md
 HINT="cd web && npm ci --ignore-scripts" need web/node_modules/.bin/vite "$XT/LICENSE" web/node_modules/svelte/LICENSE.md web/node_modules/clsx/license
 HINT="vendored" need third_party/AirWgsl/upstream/LICENSE third_party/AirWgsl/intrinsics.toml
 command -v cargo >/dev/null || die "needs cargo with wasm32-unknown-unknown (airwgsl_js.wasm)"
-HINT="node tools/xnu-node/vendor-net.mjs" need "$W/vendor/net.mjs" "$W/vendor/net-wisp.mjs" "$W/vendor/output.mjs"
+HINT="node tools/xnu-node/vendor-net.ts" need "$W/vendor/net.mjs" "$W/vendor/net-wisp.mjs" "$W/vendor/output.mjs"
 HINT="tools/xnu-node/boot-iter.sh, or the CI 'kernel' artifact; XNU_BUILD=DIR" need "$BUILD/xnu.wasm" "$BUILD/kwemu.wasm"
 HINT="tools/smp/build.sh (XNU_SMP=1 XNU_SHARED_MIB=16384); XNU_SMP_BUILD=DIR" need "$SMPBUILD/shared/xnu.wasm" "$SMPBUILD/shared/xnu-cpu.wasm" "$SMPBUILD/shared/kwemu.wasm" "$SMPBUILD/shared/kwemu-cpu.wasm"
 HINT="scripts/setup.sh, scripts/xnu-prepare.sh" need "$W/xnu/APPLE_LICENSE" "$W/unkernel/LICENSE" "$W/unkernel/LICENSE-MIT" "$W/libdispatch/LICENSE"
@@ -114,9 +114,22 @@ TMPW=$(mktemp -d "${TMPDIR:-/tmp}/build-site.XXXXXX"); trap 'rm -rf "$TMPW"' EXI
 
 # ---- the page, host, network stack, terminal ----
 # index.html, compat.html, assets/ (emptyOutDir is off; the runner config loader writes no temp file next to the config)
-(cd web && ./node_modules/.bin/vite build --config ui/vite.config.mjs --configLoader runner --outDir "$OUT" --logLevel warn)
-# every browser module of web/ (the dev server's and the Wisp server's are Node only), and web/multiuser-prep.sh
-for f in web/*.mjs; do case "$f" in web/serve.mjs|web/wisp-server.mjs) ;; *) cp "$f" "$OUT/" ;; esac; done
+(cd web && ./node_modules/.bin/vite build --config ui/vite.config.ts --configLoader runner --outDir "$OUT" --logLevel warn)
+# every browser module of web/ (the dev server's and the Wisp server's are Node only), stripped of TS types for browsers
+strip_ts() {
+  node --input-type=module - "$@" <<'EOF'
+import fs from 'node:fs';
+import path from 'node:path';
+import { stripTypeScriptTypes } from 'node:module';
+const outDir = process.argv[2];
+for (const src of process.argv.slice(3)) {
+  const js = stripTypeScriptTypes(fs.readFileSync(src, 'utf8'), { mode: 'strip' });
+  fs.writeFileSync(path.join(outDir, path.basename(src)), js, 'utf8');
+}
+EOF
+}
+WEB_TS=(); for f in web/*.ts; do case "$f" in web/serve.ts|web/wisp-server.ts) ;; *) WEB_TS+=("$f") ;; esac; done
+strip_ts "$OUT" "${WEB_TS[@]}"
 cp web/multiuser-prep.sh "$OUT/"
 mkdir -p "$OUT/lib" && cp web/lib/*.mjs "$OUT/lib/"
 mkdir -p "$OUT/guest"
@@ -125,8 +138,8 @@ mkdir -p "$OUT/guest"
 xcrun clang -arch arm64e -dynamiclib -O2 -install_name @rpath/od-nullsafe-lock.dylib -o "$OUT/guest/od-nullsafe-lock.dylib" tools/guest/od-nullsafe-lock.c
 # the full profile's desktop user (make-disk.sh fetches it when run from curl | bash)
 mkdir -p "$OUT/tools/xnu-gui" && cp tools/xnu-gui/desktop-user.sh "$OUT/tools/xnu-gui/"
-cp host/*.mjs "$OUT/host/"
-cp host/smp/*.mjs "$OUT/host/smp/"   # the several-CPU kernel's CPU Workers, lock and RPC (?cpus=N)
+strip_ts "$OUT/host" host/*.ts
+strip_ts "$OUT/host/smp" host/smp/*.ts   # the several-CPU kernel's CPU Workers, lock and RPC (?cpus=N)
 cp "$W"/vendor/*.mjs "$OUT/vendor/"
 
 # ---- make-disk.sh: with XNU_SITE_URL, its default site name is this site's host ----
@@ -174,8 +187,8 @@ const lastSection = (b) => {
 fs.writeFileSync(path.join(out, 'gpu', 'airwgsl_js.wasm'), Buffer.concat([fs.readFileSync(airwgsl), custom('license', noteAirwgsl)]));
 if (lastSection(fs.readFileSync(path.join(out, 'gpu', 'airwgsl_js.wasm'))) !== 'license') throw new Error('airwgsl_js.wasm: the license section did not land last');
 const split = [];
-// xnu32.wasm/kwemu32.wasm (tools/xnu-link/lower32.sh): the 32-bit-memory kernel web/compat.mjs prefers, when built
-// build/shared/*.wasm: the several-CPU kernel's four modules (the page's ?cpus=N, web/compat.mjs plan()); xnu.wasm and
+// xnu32.wasm/kwemu32.wasm (tools/xnu-link/lower32.sh): the 32-bit-memory kernel web/compat.ts prefers, when built
+// build/shared/*.wasm: the several-CPU kernel's four modules (the page's ?cpus=N, web/compat.ts plan()); xnu.wasm and
 // xnu-cpu.wasm are over Pages' limit, so they are split like build/xnu.wasm
 const files = [['xnu.wasm', noteXnu], ['kwemu.wasm', noteKwemu], ['xnu32.wasm', noteXnu], ['kwemu32.wasm', noteKwemu]]
   .filter(([f], i) => i < 2 || fs.existsSync(path.join(build, f)))
@@ -336,7 +349,7 @@ EOF
 {
   echo "$MARK. Cloudflare Pages applies these to static files;"
   cat <<'EOF'
-# the Pages Function for split files (deploy/functions/build/[name].js) sets
+# the Pages Function for split files (deploy/functions/build/[name].ts) sets
 # the same isolation headers itself. COOP + COEP: cross-origin isolation, which
 # the page needs for SharedArrayBuffer (the keyboard ring, Atomics.wait).
 /*
@@ -359,6 +372,15 @@ EOF
 
 /README.md
   Content-Type: text/plain; charset=utf-8
+
+/*.ts
+  Content-Type: text/javascript; charset=utf-8
+
+/host/*.ts
+  Content-Type: text/javascript; charset=utf-8
+
+/host/smp/*.ts
+  Content-Type: text/javascript; charset=utf-8
 EOF
   for f in "$OUT"/build/*.wasm "$OUT"/build/shared/*.wasm "$OUT"/gpu/*.wasm; do
     [ -e "$f" ] || continue

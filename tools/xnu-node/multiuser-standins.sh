@@ -27,7 +27,7 @@ f=$mnt/private/var/db/com.apple.xpc.launchd/disabled.plist
 mkdir -p "${f%/*}"; [ -e "$f" ] || plutil -create xml1 "$f"
 plutil -replace 'com\.apple\.applekeystored' -bool true "$f"
 # system accounts' homes and the owners list (make-disk.sh's block); then run
-# tools/xnu-node/hfs-rootown.mjs IMAGE, which applies the list
+# tools/xnu-node/hfs-rootown.ts IMAGE, which applies the list
 MNT=$mnt
 eval "$(awk '/^account_homes\(\)/{p=1} p{print} /system accounts.* home folders"$/{exit}' "$ROOT/scripts/make-disk.sh")"
 [ -d "$mnt/Users/xnu" ] && echo "501 20 - R /Users/xnu" >> "$OWNERS"

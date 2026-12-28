@@ -18,4 +18,4 @@ rm -rf /tmp/xnu-wasm-stage/Library/GPUBundles/XnuCpuMetal.bundle
 cp -R "$B" /tmp/xnu-wasm-stage/Library/GPUBundles/
 for f in "$@"; do cp "$f" /tmp/xnu-wasm-stage/usr/local/bin/; done
 hdiutil detach /tmp/xnu-wasm-stage -quiet
-node "$REPO/tools/xnu-node/hfs-rootown.mjs" "$IMG" --from "$(id -u):$(id -g)" | tail -1
+node "$REPO/tools/xnu-node/hfs-rootown.ts" "$IMG" --from "$(id -u):$(id -g)" | tail -1

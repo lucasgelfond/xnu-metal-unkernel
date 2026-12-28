@@ -1,5 +1,5 @@
 # Build the kernel on Linux, then boot it in headless Chrome (Playwright) on
-# Linux and Windows: tests/browser/boot.spec.mjs (the static guests; the HFS+
+# Linux and Windows: tests/browser/boot.spec.ts (the static guests; the HFS+
 # disk cases where mkfs.hfsplus exists). The macOS-disk tests need the
 # owner's Mac (work/macos-cli.dmg) and skip here.
 name: browser
@@ -94,12 +94,12 @@ jobs:
           # memory); a Windows runner cannot commit two of those at once
           JOBS: '1'
           # Chrome, Firefox and WebKit (Safari's engine) with the page's default kernel (32-bit
-          # memory, build/xnu32.wasm), and Chrome with the memory64 one too (web/compat.mjs plan)
+          # memory, build/xnu32.wasm), and Chrome with the memory64 one too (web/compat.ts plan)
           XNU_BROWSERS: chromium,firefox,webkit,chromium-w64
         run: |
           npm ci
           npx playwright install --with-deps chromium firefox webkit
-          npx playwright test boot.spec.mjs
+          npx playwright test boot.spec.ts
       - uses: actions/upload-artifact@v4
         if: always()
         with:

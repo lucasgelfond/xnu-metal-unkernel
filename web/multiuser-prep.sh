@@ -39,7 +39,7 @@ mkdir -p /System/Volumes/VM
 # launchd jobs whose program is missing (and WindowServer, on images without the GUI's Metal bundle) hold their ports forever: configd's network plug-ins waited (no DHCP)
 missing /System/Library/LaunchDaemons /System/Library/LaunchDaemons-missing; [ -d /Library/GPUBundles/XnuCpuMetal.bundle ] || mv /System/Library/LaunchDaemons/com.apple.WindowServer.plist /System/Library/LaunchDaemons-missing/ 2>/dev/null; true
 # Services this machine never needs (no network hardware, no Apple ID/iCloud, no updates, no Siri, no Bluetooth/Wi-Fi radio): disabled in launchd's
-# disabled.plist (system domain) and disabled.501.plist (gui/501) before launchd reads them; version marker below (web/worker.mjs PREP_VERSION).
+# disabled.plist (system domain) and disabled.501.plist (gui/501) before launchd reads them; version marker below (web/worker.ts PREP_VERSION).
 # tier 1 system: analytics/crash-upload (analyticsd crash-loops), software update, MDM, push, Wi-Fi/Bluetooth/AirPlay radios, iCloud/Find My/backup, network telemetry
 U=/private/var/db/com.apple.xpc.launchd/disabled.501.plist; dis() { f=$1; shift; if [ "$f" = "$D" ]; then DL+=("$@"); else UL+=("$@"); fi; }
 dis $D com.apple.analyticsd com.apple.osanalytics.osanalyticshelper com.apple.SubmitDiagInfo com.apple.softwareupdated com.apple.mobile.softwareupdated com.apple.MobileSoftwareUpdate.CleanupPreparePathService com.apple.suhelperd com.apple.mdmclient.daemon com.apple.apsd

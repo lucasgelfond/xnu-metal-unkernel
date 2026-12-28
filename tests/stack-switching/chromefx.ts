@@ -1,0 +1,11 @@
+import fs from 'node:fs'; import { createRequire } from 'node:module';
+const req = createRequire(process.env.PW_MODULES ?? new URL('../browser/node_modules/', import.meta.url));
+const { chromium } = req('playwright-core');
+const exe = process.env.HOME + '/Library/Caches/ms-playwright/chromium-1255/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing';
+const args = process.argv.slice(3);
+const b = await chromium.launch({ executablePath: exe, args });
+const page = await b.newPage(); await page.goto('about:blank');
+const bytes = [...fs.readFileSync(process.argv[2])];
+const out = await page.evaluate(async (bytes) => { const u = new Uint8Array(bytes); const r: { validate: boolean; run?: any; err?: string } = { validate: WebAssembly.validate(u) }; try { const { instance } = await WebAssembly.instantiate(u) as any; r.run = instance.exports.run(); } catch (e) { r.err = String(e).slice(0, 160); } return r; }, bytes);
+console.log(await b.version(), JSON.stringify(args), JSON.stringify(out));
+await b.close();

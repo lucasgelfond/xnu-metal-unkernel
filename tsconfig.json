@@ -1,0 +1,35 @@
+{
+  "compilerOptions": {
+    "target": "ES2024",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "lib": ["ES2024", "DOM", "DOM.Iterable", "WebWorker"],
+    "allowImportingTsExtensions": true,
+    "erasableSyntaxOnly": true,
+    "verbatimModuleSyntax": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "allowJs": true,
+    "resolveJsonModule": true,
+    "strict": false,
+    "noImplicitAny": false,
+    "strictNullChecks": false
+  },
+  "include": [
+    "types/**/*.d.ts",
+    "host/**/*.ts",
+    "web/**/*.ts",
+    "tools/**/*.ts",
+    "tests/**/*.ts",
+    "gpu/**/*.ts",
+    "deploy/**/*.ts"
+  ],
+  "exclude": [
+    "**/node_modules/**",
+    "work/**",
+    "third_party/**",
+    "deploy/site/**",
+    "web/assets/**",
+    "web/lib/**"
+  ]
+}

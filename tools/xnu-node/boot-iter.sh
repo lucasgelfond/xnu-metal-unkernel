@@ -41,7 +41,7 @@ EOF
 t1=$(date +%s); "$ROOT/tools/xnu-link/stub_link.sh" "$CFG" "$OUT/link" "$OBJ" "$OUT/port/obj" | tail -2
 python3 "$ROOT/tools/xnu-link/table32.py" "$OUT/link/xnu.wasm" "$OUT/xnu-noasync.wasm" > /dev/null
 # arm64's division semantics (x / 0 = 0, no trap): XNU divides by values that can be 0
-node "$ROOT/tools/xnu-link/arm64_div.mjs" "$OUT/xnu-noasync.wasm" "$OUT/xnu-noasync.wasm"
+node "$ROOT/tools/xnu-link/arm64_div.ts" "$OUT/xnu-noasync.wasm" "$OUT/xnu-noasync.wasm"
 # --fpcast-emu: XNU calls many functions through pointers of another type
 # (casts to VOPFUNC, thread_continue_t, strategy routines returning int, ...);
 # arm64 does not care, a wasm call_indirect traps. binaryen gives every
@@ -58,7 +58,7 @@ t2=$(date +%s); "$WASM_OPT" --enable-memory64 --enable-bulk-memory --enable-sign
 # kwemu (pithings/unkernel, GPL): its own module over the kernel's memory, its
 # data and stack at the kernel's xnu_wasm_emu_area (port/osfmk-wasm/wasm_user.c)
 # kwemu's JIT tier (kwemu-jit.o: hot blocks compiled to wasm modules the host
-# instantiates into kwemu's table, host/kernel.mjs kw_host_jit_*); its modules
+# instantiates into kwemu's table, host/kernel.ts kw_host_jit_*); its modules
 # import a table64, so this module keeps its 64-bit table (no table32.py).
 KWEMU_O=${KWEMU_O:-$W/unkernel/zig-out/lib/kwemu-jit.o}
 EMU=$(python3 "$ROOT/tools/xnu-link/export_addr.py" "$OUT/xnu-noasync.wasm" xnu_wasm_emu_area)
@@ -76,14 +76,14 @@ case "$KWEMU_O" in
 esac
 python3 "$ROOT/tools/xnu-link/kwemu_layout.py" "$OUT/xnu-noasync.wasm" "$OUT/kwemu.wasm"
 # XNU_SHARED_MIB=8192 (the kernel's VA top; docs/smp-plan-2.md S0): the same kernel and kwemu on a shared memory, in $OUT/shared.
-# Reserve +1024 MiB of virtual headroom above the VA top so multi-CPU AOT registries (host/aot.mjs) can mem.grow().
+# Reserve +1024 MiB of virtual headroom above the VA top so multi-CPU AOT registries (host/aot.ts) can mem.grow().
 if [ -n "${XNU_SHARED_MIB:-}" ]; then
   SHARED_MAX_MIB=$((XNU_SHARED_MIB + 1024))
   mkdir -p "$OUT/shared"
-  node "$ROOT/tools/xnu-link/shared_memory.mjs" primary "$OUT/xnu.wasm" "$OUT/shared/xnu.wasm" --max-mib "$SHARED_MAX_MIB"
-  node "$ROOT/tools/xnu-link/shared_memory.mjs" secondary "$OUT/xnu.wasm" "$OUT/shared/xnu-cpu.wasm" --max-mib "$SHARED_MAX_MIB"
-  node "$ROOT/tools/xnu-link/shared_memory.mjs" import "$OUT/kwemu.wasm" "$OUT/shared/kwemu.wasm" --max-mib "$SHARED_MAX_MIB"
-  node "$ROOT/tools/xnu-link/shared_memory.mjs" import-nodata "$OUT/kwemu.wasm" "$OUT/shared/kwemu-cpu.wasm" --max-mib "$SHARED_MAX_MIB"
+  node "$ROOT/tools/xnu-link/shared_memory.ts" primary "$OUT/xnu.wasm" "$OUT/shared/xnu.wasm" --max-mib "$SHARED_MAX_MIB"
+  node "$ROOT/tools/xnu-link/shared_memory.ts" secondary "$OUT/xnu.wasm" "$OUT/shared/xnu-cpu.wasm" --max-mib "$SHARED_MAX_MIB"
+  node "$ROOT/tools/xnu-link/shared_memory.ts" import "$OUT/kwemu.wasm" "$OUT/shared/kwemu.wasm" --max-mib "$SHARED_MAX_MIB"
+  node "$ROOT/tools/xnu-link/shared_memory.ts" import-nodata "$OUT/kwemu.wasm" "$OUT/shared/kwemu-cpu.wasm" --max-mib "$SHARED_MAX_MIB"
 fi
 t3=$(date +%s); echo "[iter] compile $((t1-t0))s link $((t2-t1))s asyncify $((t3-t2))s"
-node "$ROOT/tools/xnu-node/run.mjs" "$OUT/xnu.wasm" --boot ${XNU_RAMDISK:+--ramdisk "$XNU_RAMDISK"} ${XNU_DISK:+--disk "$XNU_DISK"}
+node "$ROOT/tools/xnu-node/run.ts" "$OUT/xnu.wasm" --boot ${XNU_RAMDISK:+--ramdisk "$XNU_RAMDISK"} ${XNU_DISK:+--disk "$XNU_DISK"}

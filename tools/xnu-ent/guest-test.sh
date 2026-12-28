@@ -23,7 +23,7 @@ codesign -s - -f --entitlements "$R/tests/darwin/probes/hidprobe.entitlements" "
   echo "/usr/local/bin/entprobe < /usr/local/bin/ent-queries.txt > /tmp/ent.out; gzip -c /tmp/ent.out | base64 -b 72 | sed 's/^/ENTOUT /'"
   echo "echo ent-all-'done'"; } > "$O/in.txt"
 D=$R/work/ent-$$.img; trap 'rm -f "$D"' EXIT; cp -c "$IMG" "$D"
-XNU_DRAM_MIB=2048 XNU_TIMEOUT=900 XNU_BOOTARGS="-s wasm_entitlements_trace=1 $X" "$N" "$R/tools/xnu-node/run.mjs" "$K" --boot --disk "$D" --input "$O/in.txt" > "$O/guest.log" 2>&1 &
+XNU_DRAM_MIB=2048 XNU_TIMEOUT=900 XNU_BOOTARGS="-s wasm_entitlements_trace=1 $X" "$N" "$R/tools/xnu-node/run.ts" "$K" --boot --disk "$D" --input "$O/in.txt" > "$O/guest.log" 2>&1 &
 P=$!; while kill -0 $P 2>/dev/null && ! grep -aq "^ent-all-done" "$O/guest.log"; do sleep 2; done; sleep 2; kill $P 2>/dev/null || true; wait $P 2>/dev/null || true
 tr -d '\r' < "$O/guest.log" | grep -a "^ENTOUT " | sed 's/^ENTOUT //' | base64 -D 2>/dev/null | gunzip > "$O/out.txt" 2>/dev/null || echo "guest output damaged"
 tr -d '\r' < "$O/guest.log" | grep -aE "(ENTITLED|PLAIN) hidprobe: IOServiceOpen|panic|entitlements ignored|stub:" | sort | uniq -c

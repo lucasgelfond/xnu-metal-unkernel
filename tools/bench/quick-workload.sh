@@ -1,4 +1,4 @@
-# quick-workload.sh: the guest side of tools/bench/quick.mjs. quick.mjs sends this file to the single-user shell
+# quick-workload.sh: the guest side of tools/bench/quick.ts. quick.ts sends this file to the single-user shell
 # one line at a time (run.mjs --input), so each line is one command. Every phase runs 4 workers at once (one per CPU)
 # between QB:BEGIN and QB:END markers; bash's `time` gives the guest-side wall time (QT real user sys).
 # Only binaries of the image are used (the root is read-only: no files, pipes only).

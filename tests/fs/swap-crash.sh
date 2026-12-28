@@ -6,7 +6,7 @@ set -u
 R0=$(cd "$(dirname "$0")/../.." && pwd); B=$1 K=${2:-xnu.wasm} R=${3:-3} IMG=${4:-$R0/work/macos-cli.img}; NODE=${NODE:-$HOME/.nvm/versions/node/v24.22.1/bin/node}
 T=$(mktemp -d "${TMPDIR:-/tmp}/swap-crash.XXXXXX"); S=$T; trap 'rm -rf "$T"' EXIT; mkdir -p $T/i/usr/local/bin; cc -arch arm64e -w -o $T/i/usr/local/bin/swapstress "$R0/tests/darwin/probes/swapstress.c" || exit 2
 pre() { echo 'mount -uw /'; if [ "$1" = 1 ]; then echo 'rm -f /tmp/a.b64'; tar --no-mac-metadata -czf - -C $T/i usr | base64 -b 72 | sed 's|^|echo |; s|$| >> /tmp/a.b64|'; echo 'base64 -D -i /tmp/a.b64 | tar -xzf - -C / && echo injected'; fi; }
-boot() { XNU_TIMEOUT=$2 XNU_DRAM_MIB=1024 XNU_BOOTARGS=-s KWEMU_WASM=$B/$([ "$K" = xnu32.wasm ] && echo kwemu32.wasm || echo kwemu.wasm) exec "$NODE" $R0/tools/xnu-node/run.mjs $B/$K --boot --disk $T/d.img --input $1; }
+boot() { XNU_TIMEOUT=$2 XNU_DRAM_MIB=1024 XNU_BOOTARGS=-s KWEMU_WASM=$B/$([ "$K" = xnu32.wasm ] && echo kwemu32.wasm || echo kwemu.wasm) exec "$NODE" $R0/tools/xnu-node/run.ts $B/$K --boot --disk $T/d.img --input $1; }
 cp -c "$IMG" $T/d.img || exit 2; fail=0
 for r in $(seq 1 $R); do
   { pre $([ $r = 1 ] && echo 1 || echo 0); [ $r -gt 1 ] && echo '/usr/local/bin/swapstress check /private/sw'; [ $r -gt 1 ] && echo 'rm -rf /private/sw'; echo '/usr/local/bin/swapstress run /private/sw'; } > $T/in

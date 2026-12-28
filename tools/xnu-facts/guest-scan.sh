@@ -23,7 +23,7 @@ perl "$R/tools/xnu-facts/collect.pl" > "$O/mac.facts"
 	echo "perl /usr/local/bin/xnu-facts"
 } > "$S/in.txt"
 cp -c "$IMG" "$S/disk.img"
-XNU_TIMEOUT=${XNU_TIMEOUT:-300} XNU_BOOTARGS="-s ${XNU_BOOTARGS:-}" "$N" "$R/tools/xnu-node/run.mjs" "$K" --boot --disk "$S/disk.img" --input "$S/in.txt" > "$O/guest.log" 2>&1 || true
+XNU_TIMEOUT=${XNU_TIMEOUT:-300} XNU_BOOTARGS="-s ${XNU_BOOTARGS:-}" "$N" "$R/tools/xnu-node/run.ts" "$K" --boot --disk "$S/disk.img" --input "$S/in.txt" > "$O/guest.log" 2>&1 || true
 tr -d '\r' < "$O/guest.log" | grep -a '^F ' > "$O/guest.facts" || true
 grep -q '^F END' "$O/guest.facts" || echo "guest-scan: the guest's facts are incomplete (see $O/guest.log)" >&2
 python3 "$R/tools/xnu-facts/report.py" "$O/mac.facts" "$O/guest.facts" "$O/guest.log" > "$O/report.txt"

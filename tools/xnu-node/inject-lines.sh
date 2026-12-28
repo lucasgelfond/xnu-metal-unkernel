@@ -1,5 +1,5 @@
 #!/bin/bash
-# Console input lines (for run.mjs --input) that recreate host files in the
+# Console input lines (for run.ts --input) that recreate host files in the
 # guest: a tar of the given absolute paths, base64 in short echo lines (long
 # console lines get garbled in multi-user; heredocs do not work with --input),
 # then untarred at /. The guest's / must be writable (mount -uw / first).

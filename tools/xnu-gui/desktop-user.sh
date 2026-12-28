@@ -118,8 +118,8 @@ for src in "AC Power" "Battery Power" "UPS Power"; do
 		plutil -replace "$src.$k" -integer 0 "$PM" 2>/dev/null || plutil -insert "$src.$k" -integer 0 "$PM"
 	done
 done
-# the home is the user's from the import on (host/hfs-rootown.mjs reads this
-# list; tools/xnu-node/hfs-rootown.mjs for an image attached on the host). A
+# the home is the user's from the import on (host/hfs-rootown.ts reads this
+# list; tools/xnu-node/hfs-rootown.ts for an image attached on the host). A
 # first-boot "chown" job did it before: 180-240 s into a GUI boot, after the
 # login had begun.
 mkdir -p "$MNT/System/Library/xnu-wasm"

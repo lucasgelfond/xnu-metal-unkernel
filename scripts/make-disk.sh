@@ -12,8 +12,8 @@
 #
 # Status: works (2026-11-29, macOS 26.6.2: cli profile in ~1 min, 2.5 GB
 # UDZO; no macOS prompts when run from a terminal that already has access).
-# The site inflates it into OPFS (host/udif.mjs) and makes the files
-# root:wheel (host/hfs-rootown.mjs).
+# The site inflates it into OPFS (host/udif.ts) and makes the files
+# root:wheel (host/hfs-rootown.ts).
 #
 # Notes:
 # - plain cp, not ditto: ditto copies SIP's "restricted" file flag, which only
@@ -249,7 +249,7 @@ chmod 600 "$MNT/private/etc/master.passwd"
 # and daemons need ("failed to resolve user's home directory": analyticsd exits
 # at every launch, and others block on it): each one this Mac has and the disk
 # lacks, empty, with this Mac's mode. Who owns it goes into the list the import
-# applies after making the files root's (host/hfs-rootown.mjs; nothing here can
+# applies after making the files root's (host/hfs-rootown.ts; nothing here can
 # chown). No contents are copied.
 account_homes() {   # "uid gid mode /folder" of every account's home on this Mac
 	awk -F: '/^[^#]/ && NF >= 7 && $6 ~ /^\// { print $6 }' /etc/passwd | sort -u | while read -r h; do
@@ -260,7 +260,7 @@ account_homes() {   # "uid gid mode /folder" of every account's home on this Mac
 }
 OWNERS="$MNT/System/Library/xnu-wasm/xnu-wasm-owners"
 mkdir -p "${OWNERS%/*}"
-echo "# uid gid mode|- R|- path: not plain root's (make-disk; host/hfs-rootown.mjs)" > "$OWNERS"
+echo "# uid gid mode|- R|- path: not plain root's (make-disk; host/hfs-rootown.ts)" > "$OWNERS"
 homes=0
 while read -r u g m h; do
 	if [ ! -e "$MNT$h" ]; then mkdir -p "$MNT$h" && chmod "$m" "$MNT$h" && homes=$((homes + 1)); fi

@@ -1,0 +1,13 @@
+{
+  "name": "xnu-metal-unkernel",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/aot/spec.test.ts tests/host/random.test.ts tests/smp/rpc.test.ts tests/smp/host-off.test.ts tests/smp/gpu-channel.test.ts tests/snapshot/fmt3.test.ts tests/snapshot/lz4.test.ts tests/snapshot/format.test.ts tests/gpu/planes.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3"
+  }
+}

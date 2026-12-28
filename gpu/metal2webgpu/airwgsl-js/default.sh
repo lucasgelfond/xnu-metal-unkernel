@@ -8,4 +8,4 @@ OUT=$M2W/target-js/wasm32-unknown-unknown/release; T=$(mktemp -d "$M2W/airwgsl-j
 "$ROOT/gpu/metal2webgpu/airwgsl-js/source.sh" "$T/tree" >/dev/null
 "$T/tree/build.sh"
 mkdir -p "$OUT"; cp "$T/tree/airwgsl_js.wasm" "$OUT/.airwgsl_js.new"; mv "$OUT/.airwgsl_js.new" "$OUT/airwgsl_js.wasm"
-node "$ROOT/gpu/metal2webgpu/airwgsl-js/source-id.mjs" "$OUT/airwgsl_js.wasm"; shasum -a 256 "$OUT/airwgsl_js.wasm"
+node "$ROOT/gpu/metal2webgpu/airwgsl-js/source-id.ts" "$OUT/airwgsl_js.wasm"; shasum -a 256 "$OUT/airwgsl_js.wasm"

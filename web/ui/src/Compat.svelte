@@ -1,7 +1,7 @@
 <script>
-  // What web/compat.mjs finds in this browser (window.compatResult for tests/browser/compat-matrix.mjs)
+  // What web/compat.ts finds in this browser (window.compatResult for tests/browser/compat-matrix.ts)
   import { onMount } from 'svelte';
-  import { loadCompat } from './lib/engine.js';
+  import { loadCompat } from './lib/engine.ts';
   let rows = $state([]);
   let verdict = $state('Checking this browser…');
   let ok = $state(null);

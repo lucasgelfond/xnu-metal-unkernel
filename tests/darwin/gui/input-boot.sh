@@ -13,7 +13,7 @@ set -euo pipefail
 R=$(cd "$(dirname "$0")/../../.." && pwd); K=$1; IMG=$2; O=$3; T=${INPUT_HOST:-$R}
 N=${NODE:-$HOME/.nvm/versions/node/v24.22.1/bin/node}; free() { df -g "$R" | awk 'NR==2 {print $4}'; }
 [ "$(free)" -ge "${INPUT_MIN_GIB:-6}" ] || { echo "input-boot: $(free) GiB free"; exit 2; }
-for f in "$K/xnu.wasm" "$K/kwemu.wasm" "$IMG" "$T/tools/xnu-node/run.mjs"; do [ -f "$f" ] || { echo "input-boot: no $f"; exit 2; }; done
+for f in "$K/xnu.wasm" "$K/kwemu.wasm" "$IMG" "$T/tools/xnu-node/run.ts"; do [ -f "$f" ] || { echo "input-boot: no $f"; exit 2; }; done
 python3 "$R/tools/xnu-link/kwemu_layout.py" "$K/xnu.wasm" "$K/kwemu.wasm" || exit 2
 rm -rf "$O"; mkdir -p "$O"
 cat > "$O/in.txt" <<IN
@@ -35,7 +35,7 @@ IN
   echo "4 0 0 0 0"; echo "wait 200"; echo "5 0 0 0 0"; echo "wait 500"; echo "6 0 0 0 100"; } > "$O/events.txt"
 D=$R/work/input-$$.img; trap 'rm -f "$D"' EXIT; cp -c "$IMG" "$D"
 XNU_INPUT_EVENTS="$O/events.txt" XNU_INPUT_ON=hi-go XNU_FB="$O/fb.png" XNU_FB_MS=5000 XNU_DRAM_MIB=${XNU_DRAM_MIB:-2048} XNU_TIMEOUT=${XNU_TIMEOUT:-2100} \
-  "$N" "$T/tools/xnu-node/run.mjs" "$K/xnu.wasm" --boot --disk "$D" --input "$O/in.txt" > "$O/boot.log" 2>&1 &
+  "$N" "$T/tools/xnu-node/run.ts" "$K/xnu.wasm" --boot --disk "$D" --input "$O/in.txt" > "$O/boot.log" 2>&1 &
 P=$!; st=0
 while kill -0 $P 2>/dev/null && ! grep -aq "^end-of-script" "$O/boot.log"; do
   sleep 4; [ "$(free)" -ge 4 ] || { echo "input-boot: STOP, $(free) GiB free"; break; }

@@ -18,7 +18,7 @@ import concurrent.futures as cf, json, os, re, shutil, subprocess, sys, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 MB = os.path.join(ROOT, 'tests', 'darwin', 'mac-built')
-RUN = os.path.join(ROOT, 'tools', 'xnu-node', 'run.mjs')
+RUN = os.path.join(ROOT, 'tools', 'xnu-node', 'run.ts')
 
 CASES = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'cases.json')))
 # guest -> expected transcript (list of lines) or file name in MB

@@ -107,8 +107,8 @@ def prepare_multi_user():
     img = os.path.join(ROOT, 'work', f'macos-mu-{os.getpid()}-{secrets.token_hex(4)}.img')
     made_here.add(img)   # before the tools create it, so that a failure still removes it
     tools = os.path.join(ROOT, 'tools', 'xnu-node')
-    for c in (['node', os.path.join(tools, 'udif-expand.mjs'), DMG, img], ['bash', os.path.join(tools, 'multiuser-standins.sh'), img],
-              ['node', os.path.join(tools, 'hfs-rootown.mjs'), img]):
+    for c in (['node', os.path.join(tools, 'udif-expand.ts'), DMG, img], ['bash', os.path.join(tools, 'multiuser-standins.sh'), img],
+              ['node', os.path.join(tools, 'hfs-rootown.ts'), img]):
         subprocess.run(c, check=True, capture_output=True)
     return img
 
@@ -156,7 +156,7 @@ def run(build, name):
     if shutil.disk_usage(os.path.join(ROOT, 'work')).free < 4 << 30:
         return name, ['SKIP: under 4 GB free'], 0, ''
     img = prepare_multi_user() if mu else clone_image(base)
-    cmd = boot(['node', os.path.join(ROOT, 'tools', 'xnu-node', 'run.mjs'), os.path.join(build, 'xnu.wasm'), '--boot'], img,
+    cmd = boot(['node', os.path.join(ROOT, 'tools', 'xnu-node', 'run.ts'), os.path.join(build, 'xnu.wasm'), '--boot'], img,
           ['--input', net_multi_user_input() if name == 'net-multi-user' else memory_pressure_input() if name == 'memory-pressure'
            else os.path.join(HERE, script)] + (['--net'] if net else []))
     env = dict(os.environ, XNU_BOOTARGS=('' if mu else '-s ') + os.environ.get('XNU_BOOTARGS', ''),
