@@ -41,6 +41,7 @@ function readAt(fd, len, pos) {
   return b;
 }
 function syncPath(p) { const fd = fs.openSync(p, 'r'); try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); } }
+const cloneCopy = (src: string, dst: string) => execFileSync('cp', [process.platform === 'darwin' ? '-c' : '--reflink=auto', src, dst]);
 const dirOf = (file) => path.dirname(path.resolve(file));
 const diskName = (file, id) => `${file}.${id}.disk`;
 
@@ -101,7 +102,7 @@ function* saving(file, state, { diskFile = null, diskMode = 'clone', stamp = {},
     else if (diskFile) {
       syncPath(diskFile);
       const d = diskName(file, id);
-      execFileSync('cp', ['-c', diskFile, d]);
+      cloneCopy(diskFile, d);
       syncPath(d);
       disk = { mode: 'clone', ...diskStamp(d) };
     }
@@ -159,7 +160,7 @@ export function takeSnapshot({ meta, file }, diskFile) {
   if (meta.disk?.mode === 'clone') {
     if (fs.existsSync(diskFile) && fs.realpathSync(diskFile) === fs.realpathSync(diskName(file, meta.id))) throw new Error('--disk is the snapshot\'s own disk');
     fs.rmSync(diskFile, { force: true });
-    execFileSync('cp', ['-c', diskName(file, meta.id), diskFile]);
+    cloneCopy(diskName(file, meta.id), diskFile);
   } else if (meta.disk) {
     fs.rmSync(file);
     syncPath(dirOf(file));

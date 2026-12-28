@@ -89,7 +89,7 @@ def run(build, guest, timeout):
         want, end = expected(guest), EXIT_OK
     p = subprocess.run(['node', RUN,
                         os.path.join(build, 'xnu.wasm'), '--boot'] + boot,
-                       capture_output=True, text=True, env=env, timeout=timeout + 120)
+                       stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env, timeout=timeout + 120)
     out = p.stdout + p.stderr
     got = [norm(l) for l in out.splitlines()]
     i = 0

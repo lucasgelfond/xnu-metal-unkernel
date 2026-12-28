@@ -76,9 +76,11 @@ case "$KWEMU_O" in
 esac
 python3 "$ROOT/tools/xnu-link/kwemu_layout.py" "$OUT/xnu-noasync.wasm" "$OUT/kwemu.wasm"
 # XNU_SHARED_MIB=8192 (the kernel's VA top; docs/smp-plan-2.md S0): the same kernel and kwemu on a shared memory, in $OUT/shared.
-# Reserve +1024 MiB of virtual headroom above the VA top so multi-CPU AOT registries (host/aot.ts) can mem.grow().
+# Reserve +1024 MiB of virtual headroom above the VA top so multi-CPU AOT registries (host/aot.ts) can mem.grow(),
+# capped at 16384 MiB (262144 pages, V8's Memory64 implementation maximum).
 if [ -n "${XNU_SHARED_MIB:-}" ]; then
   SHARED_MAX_MIB=$((XNU_SHARED_MIB + 1024))
+  [ "$SHARED_MAX_MIB" -gt 16384 ] && SHARED_MAX_MIB=16384
   mkdir -p "$OUT/shared"
   node "$ROOT/tools/xnu-link/shared_memory.ts" primary "$OUT/xnu.wasm" "$OUT/shared/xnu.wasm" --max-mib "$SHARED_MAX_MIB"
   node "$ROOT/tools/xnu-link/shared_memory.ts" secondary "$OUT/xnu.wasm" "$OUT/shared/xnu-cpu.wasm" --max-mib "$SHARED_MAX_MIB"

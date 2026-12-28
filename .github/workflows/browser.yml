@@ -18,32 +18,36 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - name: TypeScript typecheck and Node 24 unit tests
+      - name: Install dependencies (root, web, browser tests)
         run: |
           npm ci
+          npm --prefix web ci --ignore-scripts
+          npm --prefix tests/browser ci --ignore-scripts
+      - name: TypeScript typecheck and Node 24 unit tests
+        run: |
           npm run typecheck
           npm test
       - name: Build Svelte web UI
         working-directory: web
-        run: |
-          npm ci --ignore-scripts
-          npm run build
+        run: npm run build
   build:
     runs-on: macos-15
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
+      - name: Toolchain (Homebrew LLVM 18, binaryen)
+        run: |
+          brew install llvm@18 binaryen
+          echo "/opt/homebrew/opt/llvm@18/bin" >> "$GITHUB_PATH"
+          echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
       - uses: actions/setup-node@v4
         with:
           node-version: 24
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Toolchain (Homebrew LLVM 18, binaryen)
-        run: |
-          brew install llvm@18 binaryen
-          echo "/opt/homebrew/opt/llvm@18/bin" >> "$GITHUB_PATH"
-          echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
+      - name: Verify Node 24
+        run: node -v
       - name: Fetch upstreams, build kwemu (scripts/setup.sh)
         run: scripts/setup.sh
       - name: XNU inputs, syntax, objects, trial link (scripts/xnu-triage-all.sh)
