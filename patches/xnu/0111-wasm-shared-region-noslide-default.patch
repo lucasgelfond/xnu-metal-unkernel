@@ -1,3 +1,11 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xnu-wasm <xnu-wasm@localhost>
+Date: Sat, 6 Dec 2026 00:00:00 +0000
+Subject: [PATCH] wasm: default shared region slide to 0 (wasm_sr_noslide=1)
+
+Keep the dyld shared cache at its unslid address by default on wasm so
+persistent AOT modules hit immediately across boots without re-sliding.
+---
 diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
 index 64d187a..471610f 100644
 --- a/bsd/vm/vm_unix.c

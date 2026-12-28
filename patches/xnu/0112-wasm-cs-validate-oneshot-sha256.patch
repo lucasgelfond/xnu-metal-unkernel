@@ -1,3 +1,4 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: xnu-metal-unkernel <noreply@local>
 Date: Sun, 6 Dec 2026 00:00:00 +0000
 Subject: [PATCH] wasm: fast oneshot SHA-256 for code-signing validation and cdhash
