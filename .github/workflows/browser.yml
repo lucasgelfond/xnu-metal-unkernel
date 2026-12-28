@@ -112,6 +112,7 @@ jobs:
       - name: Playwright
         working-directory: tests/browser
         env:
+          XNU_BUILD: ${{ github.workspace }}/work/bi
           # each kernel grows wasm memory to 8 GiB (the kernel VA lives in linear
           # memory); a Windows runner cannot commit two of those at once
           JOBS: '1'

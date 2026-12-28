@@ -24,9 +24,9 @@ function workDir(...p) {
   const main = path.resolve(ROOT, '..', '..', 'work', ...p);
   return fs.existsSync(main) ? main : own;
 }
-const build = path.resolve(arg('--build', process.env.XNU_BUILD || workDir('bi-d19')));
+const build = path.resolve(arg('--build', process.env.XNU_BUILD || (fs.existsSync(workDir('bi-d19')) ? workDir('bi-d19') : fs.existsSync(workDir('bi')) ? workDir('bi') : workDir('site-bi'))));
 // ?cpus=N: the kernel built for several CPUs, <dir>/shared/{xnu,xnu-cpu,kwemu,kwemu-cpu}.wasm, served as /build/shared/
-const smpBuild = path.resolve(arg('--smp-build', process.env.XNU_SMP_BUILD || workDir('bi-smp')));
+const smpBuild = path.resolve(arg('--smp-build', process.env.XNU_SMP_BUILD || (fs.existsSync(workDir('bi-smp')) ? workDir('bi-smp') : workDir('site-smp'))));
 function airwgslDir() {
   const f = arg('--airwgsl', process.env.XNU_AIRWGSL);
   if (f) return path.dirname(path.resolve(f));
