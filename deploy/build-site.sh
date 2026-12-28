@@ -375,12 +375,6 @@ EOF
 
 /*.ts
   Content-Type: text/javascript; charset=utf-8
-
-/host/*.ts
-  Content-Type: text/javascript; charset=utf-8
-
-/host/smp/*.ts
-  Content-Type: text/javascript; charset=utf-8
 EOF
   for f in "$OUT"/build/*.wasm "$OUT"/build/shared/*.wasm "$OUT"/gpu/*.wasm; do
     [ -e "$f" ] || continue
