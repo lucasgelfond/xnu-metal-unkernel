@@ -13,7 +13,7 @@ const post = (m, t) => (node ? port.postMessage(m, t) : globalThis.postMessage(m
 let ex = null, mem = null, cpu = 0n, caps = 0, shared = false, mem32 = false, env = {}, store = null;
 const MiB = 1n << 20n;
 const CPU = 64n * MiB, SPEC = 128n * MiB, RES = 120n * MiB, WORK = 256n * MiB, WORK_LEN = 512n * MiB, OUT = 768n * MiB, OUT_LEN = 256n * MiB, TOTAL = 1024n * MiB;
-const CACHE_BASE = 0x1_8000_0000, CACHE_SPAN = 0x1_0000_0000;
+const CACHE_BASE = 0x1_8000_0000, CACHE_SPAN = 0x2_0000_0000;   // the shared region (unslid): what the file keeps is inside it
 
 const ports = new Map(), parts = new Map();
 const fsm = node ? await import('node:fs') : null;
@@ -22,10 +22,42 @@ let kwVer = null;
 let ident = null, persisted = null, busy = false, dirty = false, seq = 0, last = '', saved = '', savedWords = 0;
 let installedWords = 0, loadedStored = false, capped = false, coalesceTimer = null;
 let baseEntries = new Set(), overlayHistory = null, overlayFuncs = 0, overlaySeq = 0;
+let lastBaseModule = null, lastOverlayModules = [];
 let readyResolve;
 const ready = new Promise((r) => { readyResolve = r; });
 const stats = { saves: 0, saveBytes: 0, loadMs: 0, loaded: null };
 const say = (text) => { for (const p of ports.values()) p.postMessage({ t: 'log', text }); };
+
+// Background Liftoff warming on the Worker thread: compiles functions into V8's shared NativeModule in small
+// event-loop slices so CPU 0 hits zero lazy-compile stalls, while never delaying incoming port messages.
+function warmModuleAsync(module, n) {
+  if (env.XNU_AOT_WARM === '0' || !n) return;
+  try {
+    const idx = mem32 ? 'i32' : 'i64', I = (v) => (mem32 ? Number(v) : BigInt(v));
+    const sm = new WebAssembly.Memory({ initial: I(1), maximum: I(1), address: idx, shared: (caps & 8) !== 0 });
+    const tab = () => new WebAssembly.Table({ element: 'anyfunc', initial: I(1 + n + 2), address: idx });
+    const aot = tab(), g = (v, t) => new WebAssembly.Global({ value: t }, t === 'i64' ? BigInt(v) : Number(v));
+    new WebAssembly.Instance(module, { env: { memory: sm, table: tab(), aot, base: g(0, 'i64'), link: g(0, 'i64'), tbase: g(1, idx) } });
+    let i = 1;
+    let sched;
+    if (typeof setImmediate === 'function') {
+      sched = setImmediate;
+    } else if (typeof MessageChannel === 'function') {
+      const ch = new MessageChannel();
+      let nextFn = null;
+      ch.port1.onmessage = () => { const f = nextFn; nextFn = null; f?.(); };
+      sched = (fn) => { nextFn = fn; ch.port2.postMessage(0); };
+    } else {
+      sched = (fn) => setTimeout(fn, 0);
+    }
+    const step = () => {
+      const end = Math.min(n, i + 256);
+      for (; i <= end; i++) aot.get(I(i))?.(0n, 0n, 0n, 0n);
+      if (i <= n) sched(step);
+    };
+    sched(step);
+  } catch {}
+}
 
 const aotFlags = () => ((Number(env.XNU_AOT_FLAGS ?? 20)) | (1 << 30)) >>> 0;
 const modulesOn = () => env.XNU_AOT_MODULES !== '0';
@@ -49,6 +81,7 @@ async function init(m) {
   if (env.XNU_AOT_CACHE !== '0') store = await openStore(env).catch(() => null);
   const rawBytes = m.kwemuBytes ?? (m.kwemu instanceof WebAssembly.Module ? null : m.kwemu);
   if (rawBytes) kwVer = (await sha256(rawBytes)).slice(0, 16);
+  else if (m.kwTag) kwVer = String(m.kwTag).replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 24);
   T('init done, store', store?.kind, 'kwVer', kwVer);
   readyResolve();
 }
@@ -57,6 +90,10 @@ function attach(c, p) {
   ports.set(c, p);
   const h = (m) => onPort(c, m);
   if (node) p.on('message', h); else p.onmessage = (e) => h(e.data);
+  if (lastBaseModule) {
+    p.postMessage(lastBaseModule);
+    for (const ov of lastOverlayModules) p.postMessage(ov);
+  }
 }
 
 async function onPort(c, m) {
@@ -170,7 +207,9 @@ async function run() {
   baseEntries = new Set([...merged.ents, ...merged.alts]);
   overlayHistory = null; overlayFuncs = 0; overlaySeq = 0;
   if (r.stored) loadedStored = true;
-  for (const p of ports.values()) p.postMessage({ t: 'module', ...r, seq: ++seq, overlay: false, cached: !!persisted });
+  lastBaseModule = { t: 'module', ...r, seq: ++seq, overlay: false, cached: !!persisted };
+  lastOverlayModules = [];
+  for (const p of ports.values()) p.postMessage(lastBaseModule);
   say(`[aot] module ${seq}: ${r.n} functions, ${(r.bytes / 2 ** 20).toFixed(1)} MiB, spec ${JSON.stringify(counts(merged))}${persisted ? ' (with the kept code)' : ''}${r.stored ? ', module from the store' : ''}`);
   if (ident && store) await save(merged, slideBase);
 }
@@ -202,6 +241,7 @@ async function runOverlay() {
   overlayFuncs += raw.n;
   overlaySeq++;
   const msg = { t: 'module', module, desc: raw.desc, n: raw.n, bytes: raw.bytes.length, insns: raw.insns, translateMs: t1 - t0, compileMs, stored: false, seq: ++seq, overlay: true, cached: false };
+  lastOverlayModules.push(msg);
   for (const p of ports.values()) p.postMessage(msg);
   say(`[aot] overlay ${overlaySeq} (module ${seq}): +${raw.n} functions (${raw.insns} instructions, total overlay ${overlayFuncs}), ${(raw.bytes.length / 2 ** 20).toFixed(1)} MiB, translated ${(t1 - t0).toFixed(0)} ms + compiled ${compileMs.toFixed(0)} ms`);
 }
@@ -284,9 +324,9 @@ async function warm(module, n) {
   for (let i = 1; i <= n; i++) aot.get(I(i))?.(0n, 0n, 0n, 0n);
 }
 
-function translateRaw(spec) {
+function translateRaw(spec, flags = aotFlags()) {
   new BigUint64Array(mem.buffer, Number(SPEC), spec.length).set(spec);
-  const len = Number(ex.kw_aot_translate(cpu, SPEC, aotFlags(), WORK, WORK_LEN, OUT, OUT_LEN, RES));
+  const len = Number(ex.kw_aot_translate(cpu, SPEC, flags, WORK, WORK_LEN, OUT, OUT_LEN, RES));
   if (!len) throw new Error('kw_aot_translate failed');
   const res = new BigUint64Array(mem.buffer, Number(RES), 4);
   const bytes = new Uint8Array(mem.buffer, Number(OUT), len).slice();
@@ -305,7 +345,7 @@ async function translate(spec) {
   if (hit) {
     const t1 = performance.now();
     const module = await WebAssembly.compile(hit.bytes);
-    await warm(module, hit.n);
+    warmModuleAsync(module, hit.n);
     return { module, desc: hit.desc, n: hit.n, bytes: hit.bytes.length, insns: hit.insns, translateMs: t1 - t0, compileMs: performance.now() - t1, stored: true };
   }
   const raw = translateRaw(spec);

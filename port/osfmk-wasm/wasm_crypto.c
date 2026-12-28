@@ -27,6 +27,23 @@
 
 __attribute__((import_module("xnu_host"), import_name("random_bytes")))
 extern void xnu_host_random_bytes(void *buf, unsigned long len);
+__attribute__((import_module("xnu_host"), import_name("sha256")))
+extern int xnu_host_sha256(const void *data, unsigned long len, void *out);
+
+int
+xnu_wasm_sha256_oneshot(const void *data, size_t len, unsigned char *digest)
+{
+	return len >= 64 && xnu_host_sha256(data, len, digest) != 0;
+}
+
+static void
+wasm_ccdigest(const struct ccdigest_info *di, size_t len, const void *data, void *digest)
+{
+	if (di == ccsha256_di() && len >= 64 && xnu_host_sha256(data, len, digest) != 0) {
+		return;
+	}
+	ccdigest(di, len, data, digest);
+}
 
 /* ---- helpers ---- */
 
@@ -641,7 +658,7 @@ wasm_digest(crypto_digest_alg_t alg, const void *data, size_t n, void *digest, s
 {
 	const struct ccdigest_info *di = alg_di(alg);
 	uint8_t full[64];
-	ccdigest(di, n, data, full);
+	wasm_ccdigest(di, n, data, full);
 	copy_digest(di, full, digest, digest_size);
 }
 
@@ -711,7 +728,7 @@ xnu_wasm_crypto_register(void)
 	f->ccdigest_init_fn = ccdigest_init;
 	f->ccdigest_update_fn = ccdigest_update;
 	f->ccdigest_final_fn = wasm_ccdigest_final;
-	f->ccdigest_fn = ccdigest;
+	f->ccdigest_fn = wasm_ccdigest;
 	f->ccmd5_di = &ccmd5_ltc_di;
 	f->ccsha1_di = &ccsha1_ltc_di;
 	f->ccsha256_di = ccsha256_di();
@@ -764,6 +781,10 @@ xnu_wasm_crypto_selftest(void)
 	uint8_t out[32];
 	ccdigest(ccsha256_di(), 3, "abc", out);
 	bad += !(out[0] == 0xba && out[1] == 0x78 && out[2] == 0x16 && out[3] == 0xbf);
+	/* Host-accelerated SHA-256 path (>= 64 bytes): 4096 zero bytes */
+	static const uint8_t zeros[4096];
+	wasm_ccdigest(ccsha256_di(), sizeof(zeros), zeros, out);
+	bad += !(out[0] == 0xad && out[1] == 0x7f && out[2] == 0xac && out[3] == 0xb2);
 
 	/* FIPS-197 C.1: AES-128 */
 	static const uint8_t key[16] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };

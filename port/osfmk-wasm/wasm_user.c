@@ -52,6 +52,8 @@ extern bool xnu_wasm_user_exec_ok(pmap_t pmap, vm_map_offset_t va);
 #endif
 __attribute__((import_module("xnu_host"), import_name("intr_pending")))
 extern int xnu_host_intr_pending(void);
+__attribute__((import_module("xnu_host"), import_name("user_budget_check")))
+extern uint64_t xnu_host_user_budget_check(void);
 
 /* ---- kwemu's C ABI (unkernel include/kw_emu.h, ABI 4) ---- */
 
@@ -347,7 +349,7 @@ xnu_wasm_user_root_loaded(uint64_t root)
 	return wasm_kw_ready && root == wasm_kw_pgd;
 }
 
-/* a nested (shared region) pmap changed: its tables are in the running task's */
+/* a nested (shared region) pmap changed: its tables are in every task's */
 void
 xnu_wasm_user_tlb_flush_current(uint64_t start, uint64_t end)
 {
@@ -630,7 +632,8 @@ xnu_wasm_user_loop(void)
 
 #if XNU_WASM_SMP
 		/* user code runs without the kernel lock; a shootdown, a kick or a host call for CPU 0 that interrupts it
-		 * is answered without the lock too, and it goes on */
+		 * is answered without the lock too, and a budget exit with no timer/IRQ pending refreshes the counter and
+		 * continues lock-free without copying register state or taking xnu_smp_lock */
 		if (xnu_smp_user_enter() != 0) {
 			recount_leave_user();
 			user_interrupts(th);
@@ -643,7 +646,7 @@ xnu_wasm_user_loop(void)
 			if (xnu_smp_user_exit() != 0) {
 				break;
 			}
-			if (kind == KW_EV_BUDGET && !xnu_wasm_prof) {
+			if (kind == KW_EV_BUDGET && __probable(!xnu_wasm_prof && xnu_smp_area.snap_req == 0)) {
 				uint64_t now = ml_get_hwclock();
 				if (!xnu_smp_timer_due(now)) {
 					kw_set_counter(wasm_kw_cpu, now);
@@ -660,7 +663,19 @@ xnu_wasm_user_loop(void)
 		}
 		xnu_smp_lock();
 #else
-		uint32_t kind = kw_run(wasm_kw_cpu, &wasm_kw_regs);
+		uint32_t kind;
+		for (;;) {
+			kind = kw_run(wasm_kw_cpu, &wasm_kw_regs);
+			if (kind == KW_EV_BUDGET && __probable(!xnu_wasm_prof)) {
+				uint64_t t = xnu_host_user_budget_check();
+				if (t != ~0ULL) {
+					kw_set_counter(wasm_kw_cpu, t);
+					wasm_kw_cpu->budget = USER_BUDGET;
+					continue;
+				}
+			}
+			break;
+		}
 #endif
 		recount_leave_user();
 

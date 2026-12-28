@@ -44,6 +44,17 @@ test('grown memory, and memory at its last page', () => {
   assert.deepEqual(nonzeroRuns(u8), [[0, 16384], [200 * MiB, 16384], [u8.length - 16384, 16384]]);
   assert.deepEqual(nonzeroRuns(u8, null), nonzeroRuns(u8));
 });
+test('nonzeroRuns handles > 4 GiB memories and offsets past 2^32', () => {
+  const GiB = 1024 * MiB;
+  const m = memory(73728), u8 = new Uint8Array(m.buffer);   // 4.5 GiB (73728 * 64 KiB)
+  const p0 = 0, p1 = 4 * GiB - 16384, p2 = 4 * GiB, p3 = u8.byteLength - 16384;
+  u8[p0 + 7] = 1; u8[p1 + 16383] = 2; u8[p2 + 4] = 3; u8[p3 + 100] = 4;
+  assert.deepEqual(nonzeroRuns(u8), [[p0, 16384], [p1, 32768], [p3, 16384]]);
+  // Also test unaligned byteOffset subarray
+  const sub = new Uint8Array(new ArrayBuffer(65536), 3, 49152);
+  sub[20000] = 0x5a;
+  assert.deepEqual(nonzeroRuns(sub, null), [[16384, 16384]]);
+});
 test('8 GiB, partly used: what a save and a load make resident', async () => {
   const mib = Number(process.env.XNU_SNAP_MIB ?? 256), dir = fs.mkdtempSync(path.join(os.tmpdir(), 'snapmem-')), file = path.join(dir, 's');
   try {

@@ -12,6 +12,8 @@ import { IRQ } from './layout.mjs';
 const IDLE = 0, ASKED = 1, DONE = 2, THREW = 3, CLAIMED = 4, SERVING = 5;
 const ARGS = 8, WHO = 2048, STATS = 16 * 8, KINDS = 32 * 2, BYTES = 16 + 8 * (ARGS + 1) + 1024 + 16 + WHO + 8 * STATS + 8 * KINDS;
 const now = () => performance.timeOrigin + performance.now();   // the same clock in every Worker
+const enc = new TextEncoder(), dec = new TextDecoder();
+const RPC_TRACE = typeof process !== 'undefined' && process.env?.XNU_RPC_TRACE === '1';
 export const rpcBuffer = (slots = 1) => new SharedArrayBuffer(BYTES * slots);
 const lockHolder = (area) => (area ? Atomics.load(area.i32, 0) - 1 : -2);   // xnu_smp_area.lock: 1 + the holder, 0 free
 
@@ -20,8 +22,8 @@ export class Rpc {
   // wake: how a caller tells the server (default: XNU_SMP_RPC in CPU 0's pending word); a server that waits in its event loop
   // (host/smp/gpu-channel.mjs) is woken by Atomics.notify on the state word instead
   // slot: which BYTES-sized part of sab (RpcSet below: one per caller CPU)
-  constructor(sab, names, log = (s) => console.error(s), wake = null, slot = 0) {
-    this.wake = wake;
+  constructor(sab, names, log = (s) => console.error(s), wake = null, slot = 0, trace = RPC_TRACE) {
+    this.wake = wake; this.trace = !!trace;
     const o = slot * BYTES;
     this.ctl = new Int32Array(sab, o, 4);          // state, function, argument types (bit set: BigInt; bits 24..27 the count), result type
     this.val = new BigInt64Array(sab, o + 16, ARGS + 1);
@@ -40,11 +42,12 @@ export class Rpc {
   }
   inFlight() {
     const n = Math.min(Atomics.load(this.meta, 3), WHO);
-    return `cpu ${Atomics.load(this.meta, 0)} (lock word ${Atomics.load(this.meta, 1)}) ${this.names[this.ctl[1]] ?? '?'}, state ${Atomics.load(this.ctl, 0)}: ${new TextDecoder().decode(this.who.slice(0, n))}`;
+    return `cpu ${Atomics.load(this.meta, 0)} (lock word ${Atomics.load(this.meta, 1)}) ${this.names[this.ctl[1]] ?? '?'}, state ${Atomics.load(this.ctl, 0)}: ${n ? dec.decode(this.who.slice(0, n)) : ''}`;
   }
   // unlocked: a call made without the kernel lock on purpose (RpcSet: each caller its own slot)
   call(area, id, a, cpu = -1, unlocked = false) {
-    if (a.length > ARGS) throw new Error(`rpc ${this.names[id]}: ${a.length} arguments`);
+    const alen = a.length;
+    if (alen > ARGS) throw new Error(`rpc ${this.names[id]}: ${alen} arguments`);
     const holder = lockHolder(area);
     if (area && !unlocked && holder !== cpu && this.unlocked++ < 5) {
       this.log(`rpc ${this.names[id]} from cpu ${cpu} without the kernel lock (holder ${holder}):\n${new Error().stack.split('\n').slice(2, 14).join('\n')}\n`);
@@ -52,19 +55,25 @@ export class Rpc {
     if (Atomics.compareExchange(this.ctl, 0, IDLE, CLAIMED) !== IDLE) {
       throw new Error(`rpc: two callers (a host call without the kernel lock): ${this.names[id]} from cpu ${cpu} (lock holder ${holder}) while ${this.inFlight()}`);
     }
-    let types = a.length << 24;
-    a.forEach((x, i) => {
+    let types = alen << 24;
+    for (let i = 0; i < alen; i++) {
+      const x = a[i];
       if (typeof x === 'bigint') { types |= 1 << i; this.val[i] = x; } else if (Number.isSafeInteger(x)) this.val[i] = BigInt(x); else { Atomics.store(this.ctl, 0, IDLE); throw new Error(`rpc ${this.names[id]}: argument ${x}`); }
-    });
+    }
     this.ctl[1] = id; this.ctl[2] = types;
-    const st = new TextEncoder().encode(new Error().stack.split('\n').slice(2, 12).join('\n')).subarray(0, WHO);
-    this.who.set(st); Atomics.store(this.meta, 3, st.length); Atomics.store(this.meta, 0, cpu); Atomics.store(this.meta, 1, holder + 1); Atomics.add(this.meta, 2, 1);
+    if (this.trace) {
+      const st = enc.encode(new Error().stack.split('\n').slice(2, 12).join('\n')).subarray(0, WHO);
+      this.who.set(st); Atomics.store(this.meta, 3, st.length);
+    } else if (Atomics.load(this.meta, 3) !== 0) {
+      Atomics.store(this.meta, 3, 0);
+    }
+    Atomics.store(this.meta, 0, cpu); Atomics.store(this.meta, 1, holder + 1); Atomics.add(this.meta, 2, 1);
     const t0 = now();
     Atomics.store(this.ctl, 0, ASKED);
     if (this.wake) this.wake(); else area.raise(0, IRQ.RPC);
     for (let s; (s = Atomics.load(this.ctl, 0)) === ASKED || s === SERVING;) Atomics.wait(this.ctl, 0, s);
     const st2 = Atomics.load(this.ctl, 0), r = this.val[ARGS], t = this.ctl[3];
-    const text = st2 === THREW ? new TextDecoder().decode(this.msg.slice(4, 4 + new DataView(this.msg.buffer, this.msg.byteOffset).getUint32(0, true))) : null;
+    const text = st2 === THREW ? dec.decode(this.msg.slice(4, 4 + new DataView(this.msg.buffer, this.msg.byteOffset).getUint32(0, true))) : null;
     if (st2 !== DONE && st2 !== THREW) throw new Error(`rpc ${this.names[id]}: state ${st2} after the call`);
     if (cpu >= 0 && cpu < 16) {
       const t1 = now(), w = t1 - t0, b = this.stats[cpu * 8 + 6], i = cpu * 8;
@@ -90,16 +99,23 @@ export class Rpc {
   serve(host) {
     if (Atomics.compareExchange(this.ctl, 0, ASKED, SERVING) !== ASKED) return false;
     const caller = Atomics.load(this.meta, 0); if (caller >= 0 && caller < 16) this.stats[caller * 8 + 6] = now();
-    const n = this.names[this.ctl[1]], types = this.ctl[2], a = [];
-    for (let i = 0; i < types >>> 24; i++) a.push(types & (1 << i) ? this.val[i] : Number(this.val[i]));
+    const n = this.names[this.ctl[1]], types = this.ctl[2], argc = types >>> 24, fn = host[n];
+    const arg = (i) => (types & (1 << i) ? this.val[i] : Number(this.val[i]));
     let st = DONE;
     this.calls++;
     try {
-      const r = host[n](...a);
+      let r;
+      if (argc === 0) r = fn();
+      else if (argc === 1) r = fn(arg(0));
+      else if (argc === 2) r = fn(arg(0), arg(1));
+      else if (argc === 3) r = fn(arg(0), arg(1), arg(2));
+      else if (argc === 4) r = fn(arg(0), arg(1), arg(2), arg(3));
+      else if (argc === 5) r = fn(arg(0), arg(1), arg(2), arg(3), arg(4));
+      else { const a = []; for (let i = 0; i < argc; i++) a.push(arg(i)); r = fn(...a); }
       if (r === undefined) this.ctl[3] = 0;
       else if (typeof r === 'bigint') { this.ctl[3] = 1; this.val[ARGS] = r; } else { this.ctl[3] = 2; this.val[ARGS] = BigInt(r); }
     } catch (e) {
-      const u = new TextEncoder().encode(String(e?.message ?? e)).subarray(0, 1000);
+      const u = enc.encode(String(e?.message ?? e)).subarray(0, 1000);
       new DataView(this.msg.buffer, this.msg.byteOffset).setUint32(0, u.length, true);
       this.msg.set(u, 4);
       st = THREW; this.error = e;                 // CPU 0 also ends (a halt, an error): its host decides
@@ -113,8 +129,8 @@ export class Rpc {
 // A slot per caller CPU (slot c for CPU c; CPU 0's is unused): a CPU may then call without the kernel lock (host/smp/smp.mjs
 // drops it around the slow calls) while another one calls too. CPU 0 serves every slot.
 export class RpcSet {
-  constructor(sab, names, log = (s) => console.error(s), wake = null) {
-    this.slots = [...Array(Math.floor(sab.byteLength / BYTES))].map((_, i) => new Rpc(sab, names, log, wake, i));
+  constructor(sab, names, log = (s) => console.error(s), wake = null, trace = RPC_TRACE) {
+    this.slots = [...Array(Math.floor(sab.byteLength / BYTES))].map((_, i) => new Rpc(sab, names, log, wake, i, trace));
     this.names = names; this.error = null;
   }
   get calls() { return this.slots.reduce((a, s) => a + s.calls, 0); }
@@ -142,5 +158,5 @@ export class RpcSet {
 }
 
 // which of host/kernel.mjs's imports go to CPU 0; the rest is per CPU (registers, time, fibers) or pure
-export const CPU0_CALLS = ['halt', 'ramdisk_size', 'ramdisk_read', 'disk_size', 'disk_readonly', 'disk_read', 'disk_write', 'console_write', 'console_read',
+export const CPU0_CALLS = ['halt', 'ramdisk_size', 'ramdisk_read', 'disk_size', 'disk_readonly', 'disk_read', 'disk_write', 'disk_readv', 'disk_writev', 'console_write', 'console_read',
   'fb_present', 'fb_present_surface', 'fb_layer', 'surface_cpu', 'input_events', 'gpu_present', 'gpu_submit', 'net_mac', 'net_send', 'net_recv', 'random_bytes'];

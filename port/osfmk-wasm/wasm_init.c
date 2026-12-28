@@ -48,6 +48,7 @@ extern boot_args const_boot_args;
 
 __attribute__((import_module("xnu_host"), import_name("console_write")))
 extern void xnu_host_console_write(const char *buf, unsigned long len);
+extern void xnu_wasm_console_flush(void);
 
 extern thread_t __xnu_wasm_current_thread;
 
@@ -61,6 +62,7 @@ xnu_wasm_log(const char *fmt, ...)
 	va_list ap;
 	int n;
 
+	xnu_wasm_console_flush();
 	va_start(ap, fmt);
 	n = vsnprintf(buf, sizeof(buf), fmt, ap);
 	va_end(ap);

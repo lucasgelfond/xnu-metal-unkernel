@@ -1,0 +1,105 @@
+From: xnu-metal-unkernel <noreply@local>
+Date: Sun, 6 Dec 2026 00:00:00 +0000
+Subject: [PATCH] wasm: fast oneshot SHA-256 for code-signing validation and cdhash
+
+Route SHA-256 page hashes in cs_validate_hash and CodeDirectory hashes
+in cs_blob_create_validated through xnu_wasm_sha256_oneshot() so the
+host can use native hardware SHA-256 (Node) or SIMD128 sha256.wasm
+(browsers) while keeping full code-signature verification.
+---
+diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
+index 79bf0cb..92abbd1 100644
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -3909,9 +3909,16 @@ ubc_cs_convert_to_multilevel_hash(struct cs_blob *blob)
+ 		const unsigned char *src = src_base + hash_index * source_hash_len;
+ 		unsigned char *dst = dst_base + hash_index * new_cd->hashSize;
+ 
+-		blob->csb_hashtype->cs_init(&mdctx);
+-		blob->csb_hashtype->cs_update(&mdctx, src, source_hash_len);
+-		blob->csb_hashtype->cs_final(dst, &mdctx);
++#if defined(__XNU_WASM__) && CRYPTO_SHA2
++		extern int xnu_wasm_sha256_oneshot(const void *data, size_t len, unsigned char *digest);
++		if ((blob->csb_hashtype != &cs_hash_sha256 && blob->csb_hashtype != &cs_hash_sha256_truncate) ||
++		    !xnu_wasm_sha256_oneshot(src, source_hash_len, dst))
++#endif
++		{
++			blob->csb_hashtype->cs_init(&mdctx);
++			blob->csb_hashtype->cs_update(&mdctx, src, source_hash_len);
++			blob->csb_hashtype->cs_final(dst, &mdctx);
++		}
+ 	}
+ 
+ 	error = cs_validate_csblob((const uint8_t *)new_blob_addr, new_blob_size, &cd, &entitlements, &der_entitlements);
+@@ -4112,9 +4119,16 @@ cs_blob_init_validated(
+ 		md_base = (const unsigned char *) cd;
+ 		md_size = ntohl(cd->length);
+ 
+-		blob->csb_hashtype->cs_init(&mdctx);
+-		blob->csb_hashtype->cs_update(&mdctx, md_base, md_size);
+-		blob->csb_hashtype->cs_final(hash, &mdctx);
++#if defined(__XNU_WASM__) && CRYPTO_SHA2
++		extern int xnu_wasm_sha256_oneshot(const void *data, size_t len, unsigned char *digest);
++		if ((blob->csb_hashtype != &cs_hash_sha256 && blob->csb_hashtype != &cs_hash_sha256_truncate) ||
++		    !xnu_wasm_sha256_oneshot(md_base, md_size, hash))
++#endif
++		{
++			blob->csb_hashtype->cs_init(&mdctx);
++			blob->csb_hashtype->cs_update(&mdctx, md_base, md_size);
++			blob->csb_hashtype->cs_final(hash, &mdctx);
++		}
+ 
+ 		memcpy(blob->csb_cdhash, hash, CS_CDHASH_LEN);
+ 
+@@ -5941,9 +5955,13 @@ cs_validate_hash(
+ 			*tainted |= CS_VALIDATE_NX;
+ 		}
+ 
+-		hashtype->cs_init(&mdctx);
++#if defined(__XNU_WASM__) && CRYPTO_SHA2
++		extern int xnu_wasm_sha256_oneshot(const void *data, size_t len, unsigned char *digest);
++		bool fast_sha256 = (hashtype == &cs_hash_sha256 || hashtype == &cs_hash_sha256_truncate);
++#endif
+ 
+ 		if (blob->csb_hash_firstlevel_pageshift) {
++			hashtype->cs_init(&mdctx);
+ 			const unsigned char *partial_data = (const unsigned char *)data;
+ 			size_t i;
+ 			for (i = 0; i < size;) {
+@@ -5951,19 +5969,31 @@ cs_validate_hash(
+ 				unsigned char partial_digest[CS_HASH_MAX_SIZE];
+ 				size_t partial_size = MIN(size - i, (1U << blob->csb_hash_firstlevel_pageshift));
+ 
+-				hashtype->cs_init(&partialctx);
+-				hashtype->cs_update(&partialctx, partial_data, partial_size);
+-				hashtype->cs_final(partial_digest, &partialctx);
++#if defined(__XNU_WASM__) && CRYPTO_SHA2
++				if (!fast_sha256 || !xnu_wasm_sha256_oneshot(partial_data, partial_size, partial_digest))
++#endif
++				{
++					hashtype->cs_init(&partialctx);
++					hashtype->cs_update(&partialctx, partial_data, partial_size);
++					hashtype->cs_final(partial_digest, &partialctx);
++				}
+ 
+ 				/* Update cumulative multi-level hash */
+ 				hashtype->cs_update(&mdctx, partial_digest, hashtype->cs_size);
+ 				partial_data = partial_data + partial_size;
+ 				i += partial_size;
+ 			}
++			hashtype->cs_final(actual_hash, &mdctx);
+ 		} else {
+-			hashtype->cs_update(&mdctx, data, size);
++#if defined(__XNU_WASM__) && CRYPTO_SHA2
++			if (!fast_sha256 || !xnu_wasm_sha256_oneshot(data, size, actual_hash))
++#endif
++			{
++				hashtype->cs_init(&mdctx);
++				hashtype->cs_update(&mdctx, data, size);
++				hashtype->cs_final(actual_hash, &mdctx);
++			}
+ 		}
+-		hashtype->cs_final(actual_hash, &mdctx);
+ 
+ 		asha1 = (const uint32_t *) actual_hash;
+ 		esha1 = (const uint32_t *) expected_hash;

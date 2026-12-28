@@ -10,11 +10,13 @@
 
 __attribute__((import_module("xnu_host"), import_name("halt")))
 extern void xnu_host_halt(unsigned int reason);
+extern void xnu_wasm_console_flush(void);
 
 __attribute__((noreturn))
 void
 xnu_wasm_halt(unsigned int reason)
 {
+	xnu_wasm_console_flush();
 	xnu_host_halt(reason);
 	__builtin_trap();       /* the host does not return */
 }

@@ -23,11 +23,15 @@ async function idbShaderCache(post) {
     r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
   });
   const map = new Map();
-  await new Promise((res, rej) => {
-    const r = db.transaction('shaders').objectStore('shaders').openCursor();
-    r.onsuccess = () => { const c = r.result; if (!c) return res(); map.set(c.key, c.value); c.continue(); };
-    r.onerror = () => rej(r.error);
+  const [keys, vals] = await new Promise((res, rej) => {
+    const os = db.transaction('shaders').objectStore('shaders');
+    const rk = os.getAllKeys(), rv = os.getAll();
+    let k = null, v = null, got = 0;
+    const done = () => { if (++got === 2) res([k, v]); };
+    rk.onsuccess = () => { k = rk.result; done(); }; rk.onerror = () => rej(rk.error);
+    rv.onsuccess = () => { v = rv.result; done(); }; rv.onerror = () => rej(rv.error);
   });
+  for (let i = 0; i < keys.length; i++) map.set(keys[i], vals[i]);
   post({ type: 'status', text: `shader cache: ${map.size} translations` });
   return {
     get: (k) => map.get(k),
@@ -35,22 +39,32 @@ async function idbShaderCache(post) {
     recordPipeline(t) { this.set('pipeline:' + t, '1'); },
     keepDrop(name, json) { this.set('drop:' + name, json); },   // the first work of a kind that could not be done (local: IndexedDB xnu-wasm-gpu)
     set: (k, v) => { map.set(k, v); try { db.transaction('shaders', 'readwrite').objectStore('shaders').put(v, k); } catch {} },
+    setMany(entries) {
+      if (!entries.length) return;
+      try {
+        const os = db.transaction('shaders', 'readwrite').objectStore('shaders');
+        for (const [k, v] of entries) { map.set(k, v); os.put(v, k); }
+      } catch {
+        for (const [k, v] of entries) map.set(k, v);
+      }
+    },
   };
 }
 
 export async function startHostGpu({ opts, env, post, print, flush, memory }) {
-  const { createGpu } = await import('../host/gpu.mjs');
-  const aw = await fetch(opts.airwgslUrl).then((r) => (r.ok ? r.arrayBuffer() : null)).then((b) => b && new Uint8Array(b)).catch(() => null);
+  const [{ createGpu }, aw, cache, pack] = await Promise.all([
+    import('../host/gpu.mjs'),
+    fetch(opts.airwgslUrl).then((r) => (r.ok ? r.arrayBuffer() : null)).then((b) => b && new Uint8Array(b)).catch(() => null),
+    idbShaderCache(post).catch(() => null),
+    opts.cacheUrl ? fetch(opts.cacheUrl).then((r) => r.json()).catch((e) => { print(`[gpu] shader pack ${opts.cacheUrl}: ${e.message}\n`); return null; }) : Promise.resolve(null),
+  ]);
   let shown = 0, shownAt = 0;
-  const cache = await idbShaderCache(post).catch(() => null);
   // a pre-translated pack (gpu/metal2webgpu/scan/pretranslate.mjs PACK.json): merged into the cache once
-  if (cache && opts.cacheUrl) {
-    try {
-      const pack = await (await fetch(opts.cacheUrl)).json();
-      let added = 0;
-      for (const [k, v] of Object.entries(pack)) if (!cache.get(k)) { cache.set(k, v); added++; }
-      post({ type: 'status', text: `shader cache: ${added} pre-translated added` });
-    } catch (e) { print(`[gpu] shader pack ${opts.cacheUrl}: ${e.message}\n`); }
+  if (cache && pack) {
+    const toAdd = [];
+    for (const [k, v] of Object.entries(pack)) if (!cache.get(k)) toAdd.push([k, v]);
+    cache.setMany(toAdd);
+    post({ type: 'status', text: `shader cache: ${toAdd.length} pre-translated added` });
   }
   watchLoss(navigator.gpu, (why) => { const t = gpuLostNotice(why); print(`[gpu] ${t}\n`); flush(); post({ type: 'status', text: t }); });
   const gpu = await createGpu({ gpu: navigator.gpu, memory, airwgsl: aw, log: (t) => print(t + '\n'), env,
